@@ -374,3 +374,182 @@ fn server_tools_complete_in_single_turn() {
     assert_eq!(assistant.content, "Here is the latest news for today.");
     assert!(assistant.tool_calls.is_empty());
 }
+
+struct RecordingMockTransport {
+    inner: Arc<MockTransport>,
+    requests: std::sync::Mutex<Vec<phone_buddy::llm::ConversationRequest>>,
+}
+
+impl RecordingMockTransport {
+    fn new(turns: Vec<MockTurn>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: MockTransport::new(turns),
+            requests: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn captured_requests(&self) -> Vec<phone_buddy::llm::ConversationRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl phone_buddy::llm::transport::LlmTransport for RecordingMockTransport {
+    async fn request_stream(
+        &self,
+        req: &phone_buddy::llm::ConversationRequest,
+    ) -> phone_buddy::error::EngineResult<phone_buddy::llm::transport::ChunkStream> {
+        self.requests.lock().unwrap().push(req.clone());
+        self.inner.request_stream(req).await
+    }
+
+    fn name(&self) -> &str {
+        "recording-mock"
+    }
+}
+
+#[test]
+fn browser_profile_allowlist_prompt_override_and_in_memory_sessions() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig {
+        api_key: "local".into(),
+        base_url: "http://mock.local/v1".into(),
+        model: "qwen3.5-0.8b".into(),
+        root_dir: root.path().to_path_buf(),
+        max_turns: 4,
+        builtin_tools_allowlist: Some(vec![]),
+        system_prompt_override: Some(
+            "You are APUS Browser AI. Answer strictly from page sentences.".into(),
+        ),
+        persist_sessions: false,
+        ..Default::default()
+    };
+
+    let transport = RecordingMockTransport::new(vec![
+        // Turn 1: model calls host tool `page_sentences` and also attempts a disallowed `local_shell`
+        MockTurn::calls(vec![
+            (
+                "call_page_1".into(),
+                "page_sentences".into(),
+                serde_json::json!({"start": 0, "limit": 2}),
+            ),
+            (
+                "call_shell_1".into(),
+                "local_shell".into(),
+                serde_json::json!({"command": ["ls"]}),
+            ),
+        ]),
+        MockTurn::text("[0] Rust ensures memory safety."),
+        // Turn 2: follow-up in the same in-memory session
+        MockTurn::text("Follow-up confirmed from in-memory session."),
+    ]);
+
+    let engine = PhoneBuddyEngine::with_transport(cfg, transport.clone()).unwrap();
+
+    // Built-in registries (both primary and subagent) are completely empty.
+    assert!(engine.tools().names().is_empty());
+    assert!(engine.task_manager().subagent_tools().names().is_empty());
+
+    // Register browser host tool `page_sentences` + callback.
+    let specs = phone_buddy::tools::host::HostToolHub::parse_tool_defs(
+        r#"[{
+            "type": "function",
+            "function": {
+                "name": "page_sentences",
+                "description": "Fetch extracted sentences from the current browser tab.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "start": {"type": "integer"},
+                        "limit": {"type": "integer"}
+                    }
+                }
+            }
+        }]"#,
+    )
+    .unwrap();
+    engine.set_host_tools(specs);
+
+    let hub = engine.host_tools().clone();
+    engine.set_host_callbacks(
+        None,
+        Some(Arc::new(move |call_id, name, _args| {
+            assert_eq!(name, "page_sentences");
+            let hub = hub.clone();
+            std::thread::spawn(move || {
+                hub.complete(&call_id, true, "[0] Rust ensures memory safety.")
+                    .unwrap();
+            });
+        })),
+    );
+
+    let observer = Arc::new(RecordingObserver::new());
+    let first_outcome = engine
+        .chat("tab_session_1", "Summarize this page", Some(observer.clone()))
+        .unwrap();
+    assert_eq!(first_outcome.final_text, "[0] Rust ensures memory safety.");
+
+    // Verify `local_shell` did NOT bypass the allowlist when `busybox` was excluded.
+    let events = observer.snapshot();
+    let shell_failed = events.iter().any(|e| match e {
+        AgentEvent::ToolCallResult {
+            name, ok, output, ..
+        } => name == "local_shell" && !*ok && output.contains("was not found"),
+        _ => false,
+    });
+    assert!(
+        shell_failed,
+        "local_shell must be rejected when busybox is excluded: {events:?}"
+    );
+
+    // Second turn on the same session preserves multi-turn context in memory.
+    let second_outcome = engine
+        .chat("tab_session_1", "Confirm previous point", None)
+        .unwrap();
+    assert_eq!(
+        second_outcome.final_text,
+        "Follow-up confirmed from in-memory session."
+    );
+
+    // Inspect wire requests sent to the model.
+    let requests = transport.captured_requests();
+    assert_eq!(requests.len(), 3);
+
+    for req in &requests {
+        let tool_names: Vec<&str> = req
+            .tools
+            .as_ref()
+            .expect("host tool must be advertised")
+            .iter()
+            .map(|t| t.function.name.as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["page_sentences"]);
+
+        let sys_text = match &req.items[0] {
+            phone_buddy::conversation::ConversationItem::System(s) => s.content.as_str(),
+            other => panic!("expected System item first, got {other:?}"),
+        };
+        assert_eq!(
+            sys_text,
+            "You are APUS Browser AI. Answer strictly from page sentences."
+        );
+        assert!(!sys_text.contains("busybox"));
+        assert!(!sys_text.contains("PhoneBuddy"));
+    }
+
+    // Turn 2 request must contain Turn 1's assistant reply from the in-memory store.
+    let turn2_has_turn1_reply = requests[2].items.iter().any(|item| {
+        item.as_assistant()
+            .is_some_and(|a| a.content == "[0] Rust ensures memory safety.")
+    });
+    assert!(
+        turn2_has_turn1_reply,
+        "in-memory session must carry Turn 1 history into Turn 2"
+    );
+
+    // Zero session directory or session files written to disk.
+    assert!(
+        !root.path().join(".phonebuddy").exists(),
+        ".phonebuddy directory should not be created when persist_sessions is false"
+    );
+    assert_eq!(engine.list_sessions().unwrap().len(), 1);
+}

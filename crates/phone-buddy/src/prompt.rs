@@ -48,6 +48,27 @@ pub fn build_subagent_prompt(cfg: &EngineConfig) -> String {
 }
 
 fn assemble(cfg: &EngineConfig, audience: Audience) -> String {
+    if let Some(override_text) = cfg
+        .system_prompt_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut prompt = override_text.to_string();
+        if let Some(extra) = &cfg.system_prompt_extra {
+            let extra = extra.trim();
+            if !extra.is_empty() {
+                if !prompt.ends_with('\n') {
+                    prompt.push('\n');
+                }
+                prompt.push_str("\n<product_instructions>\n");
+                prompt.push_str(extra);
+                prompt.push_str("\n</product_instructions>\n");
+            }
+        }
+        return prompt;
+    }
+
     let name = cfg.resolved_agent_name();
     let answer_language = if cfg.locale.starts_with("zh") {
         "Default to Chinese (简体中文). Follow an explicit language request if the user switches."
@@ -204,5 +225,53 @@ mod tests {
         let prompt = build_system_prompt(&c);
         assert!(prompt.starts_with("You are Acme,"));
         assert!(prompt.contains("Be brief."));
+    }
+
+    #[test]
+    fn system_prompt_override_replaces_builtin_sandbox_sections() {
+        let mut c = cfg();
+        c.enable_web_search = true;
+        c.system_prompt_override = Some(
+            "  You are APUS Browser AI, an on-device reading assistant.  ".into(),
+        );
+
+        let primary = build_system_prompt(&c);
+        assert_eq!(
+            primary,
+            "You are APUS Browser AI, an on-device reading assistant."
+        );
+        for forbidden in [
+            "PhoneBuddy",
+            "<environment>",
+            "<action_safety>",
+            "<working>",
+            "busybox",
+            "read_file",
+            "run_script",
+            "web_search",
+            "sandbox",
+        ] {
+            assert!(
+                !primary.contains(forbidden),
+                "override prompt must not leak {forbidden:?}: {primary}"
+            );
+        }
+
+        let subagent = build_subagent_prompt(&c);
+        assert_eq!(subagent, primary);
+
+        c.system_prompt_extra = Some("  Quote sentence indices as [n].  ".into());
+        let with_extra = build_system_prompt(&c);
+        assert!(with_extra.starts_with("You are APUS Browser AI"));
+        assert!(with_extra.contains("<product_instructions>\nQuote sentence indices as [n].\n</product_instructions>"));
+    }
+
+    #[test]
+    fn whitespace_system_prompt_override_falls_back_to_default_prompt() {
+        let mut c = cfg();
+        c.system_prompt_override = Some("   \n  ".into());
+        let prompt = build_system_prompt(&c);
+        assert!(prompt.starts_with("You are PhoneBuddy, a mobile assistant"));
+        assert!(prompt.contains("<environment>"));
     }
 }

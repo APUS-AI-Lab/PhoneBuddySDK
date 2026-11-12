@@ -109,6 +109,14 @@ impl ToolRegistry {
         self.order.clone()
     }
 
+    /// Retain only tools whose name appears in `allowlist`, preserving order.
+    pub fn retain_allowed(&mut self, allowlist: &[String]) {
+        let allowed: std::collections::HashSet<&str> =
+            allowlist.iter().map(String::as_str).collect();
+        self.order.retain(|name| allowed.contains(name.as_str()));
+        self.tools.retain(|name, _| allowed.contains(name.as_str()));
+    }
+
     /// Tool definitions in the chat-completions wire format.
     pub fn wire_definitions(&self) -> Vec<ToolDefinitionWire> {
         self.order

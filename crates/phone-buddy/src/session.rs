@@ -7,7 +7,9 @@
 //! Format v2 stores an ordered [`ConversationItem`] list. v1 files
 //! (`messages: Vec<ChatMessage>`) are still readable and upgraded on save.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,77 +77,128 @@ struct StoredSessionHeader {
     format_version: u32,
 }
 
+enum SessionBackend {
+    Disk(PathBuf),
+    Memory(Mutex<HashMap<String, StoredSession>>),
+}
+
 pub struct SessionStore {
-    dir: PathBuf,
+    backend: SessionBackend,
 }
 
 impl SessionStore {
     pub fn new(dir: PathBuf) -> EngineResult<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            backend: SessionBackend::Disk(dir),
+        })
     }
 
-    fn path(&self, id: &str) -> PathBuf {
+    /// Create an ephemeral in-memory session store that never touches disk.
+    pub fn new_in_memory() -> Self {
+        Self {
+            backend: SessionBackend::Memory(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn path(dir: &std::path::Path, id: &str) -> PathBuf {
         // Defensive: session ids are our own uuids, but never trust input.
         let safe: String = id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
             .collect();
-        self.dir.join(format!("{safe}.json"))
+        dir.join(format!("{safe}.json"))
     }
 
     pub fn load(&self, id: &str) -> EngineResult<Option<StoredSession>> {
-        let path = self.path(id);
-        if !path.exists() {
-            return Ok(None);
+        match &self.backend {
+            SessionBackend::Disk(dir) => {
+                let path = Self::path(dir, id);
+                if !path.exists() {
+                    return Ok(None);
+                }
+                let text = std::fs::read_to_string(&path)?;
+                parse_session_json(id, &text).map(Some)
+            }
+            SessionBackend::Memory(map) => Ok(map.lock().unwrap().get(id).cloned()),
         }
-        let text = std::fs::read_to_string(&path)?;
-        parse_session_json(id, &text).map(Some)
     }
 
     pub fn save(&self, session: &StoredSession) -> EngineResult<()> {
         let mut to_write = session.clone();
         to_write.format_version = 2;
-        let text = serde_json::to_string_pretty(&to_write)?;
-        let tmp = self.path(&session.id).with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, self.path(&session.id))?;
-        Ok(())
+        match &self.backend {
+            SessionBackend::Disk(dir) => {
+                let text = serde_json::to_string_pretty(&to_write)?;
+                let target = Self::path(dir, &session.id);
+                let tmp = target.with_extension("tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, target)?;
+                Ok(())
+            }
+            SessionBackend::Memory(map) => {
+                map.lock().unwrap().insert(session.id.clone(), to_write);
+                Ok(())
+            }
+        }
     }
 
     pub fn delete(&self, id: &str) -> EngineResult<()> {
-        let path = self.path(id);
-        if path.exists() {
-            std::fs::remove_file(path)?;
+        match &self.backend {
+            SessionBackend::Disk(dir) => {
+                let path = Self::path(dir, id);
+                if path.exists() {
+                    std::fs::remove_file(path)?;
+                }
+                Ok(())
+            }
+            SessionBackend::Memory(map) => {
+                map.lock().unwrap().remove(id);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub fn list(&self) -> EngineResult<Vec<SessionMeta>> {
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let Some(entry) = entry.ok() else { continue };
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+        match &self.backend {
+            SessionBackend::Disk(dir) => {
+                for entry in std::fs::read_dir(dir)? {
+                    let Some(entry) = entry.ok() else { continue };
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    let id = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let Ok(s) = parse_session_json(id, &text) else {
+                        continue;
+                    };
+                    out.push(SessionMeta {
+                        id: s.id,
+                        title: s.title,
+                        created_at: s.created_at,
+                        updated_at: s.updated_at,
+                        message_count: user_assistant_count(&s.items),
+                    });
+                }
             }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let Ok(s) = parse_session_json(id, &text) else {
-                continue;
-            };
-            out.push(SessionMeta {
-                id: s.id,
-                title: s.title,
-                created_at: s.created_at,
-                updated_at: s.updated_at,
-                message_count: user_assistant_count(&s.items),
-            });
+            SessionBackend::Memory(map) => {
+                for s in map.lock().unwrap().values() {
+                    out.push(SessionMeta {
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        created_at: s.created_at.clone(),
+                        updated_at: s.updated_at.clone(),
+                        message_count: user_assistant_count(&s.items),
+                    });
+                }
+            }
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
@@ -365,5 +418,51 @@ mod tests {
         assert_eq!(v1_meta.message_count, 2); // User + Assistant, not tool
         let v2_meta = list.iter().find(|m| m.id == "v2s").unwrap();
         assert_eq!(v2_meta.message_count, 2);
+    }
+
+    #[test]
+    fn in_memory_store_supports_crud_without_disk_io() {
+        let store = SessionStore::new_in_memory();
+        assert!(store.load("missing").unwrap().is_none());
+        assert!(store.list().unwrap().is_empty());
+
+        let first = StoredSession {
+            id: "tab-1".into(),
+            title: "Older Tab".into(),
+            created_at: "2026-08-17T00:00:00Z".into(),
+            updated_at: "2026-08-17T00:01:00Z".into(),
+            format_version: 1,
+            items: vec![
+                ConversationItem::user("summarize this page"),
+                ConversationItem::assistant("Here are 3 key points."),
+                ConversationItem::tool_result("call_1", "sentences"),
+            ],
+        };
+        let second = StoredSession {
+            id: "tab-2".into(),
+            title: "Newer Tab".into(),
+            created_at: "2026-08-17T00:02:00Z".into(),
+            updated_at: "2026-08-17T00:05:00Z".into(),
+            format_version: 2,
+            items: vec![ConversationItem::user("translate paragraph 2")],
+        };
+
+        store.save(&first).unwrap();
+        store.save(&second).unwrap();
+
+        let loaded = store.load("tab-1").unwrap().unwrap();
+        assert_eq!(loaded.format_version, 2);
+        assert_eq!(loaded.items, first.items);
+
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "tab-2");
+        assert_eq!(list[0].message_count, 1);
+        assert_eq!(list[1].id, "tab-1");
+        assert_eq!(list[1].message_count, 2);
+
+        store.delete("tab-1").unwrap();
+        assert!(store.load("tab-1").unwrap().is_none());
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 }

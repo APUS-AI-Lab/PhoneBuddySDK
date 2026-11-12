@@ -222,6 +222,11 @@ impl TaskManager {
         self.client.pool_id()
     }
 
+    /// Tool registry available to subagent tasks.
+    pub fn subagent_tools(&self) -> &Arc<ToolRegistry> {
+        &self.subagent_tools
+    }
+
     fn system_prompt(&self) -> String {
         let mut cfg = self.config.clone();
         self.prompt.lock().unwrap().apply_to(&mut cfg);

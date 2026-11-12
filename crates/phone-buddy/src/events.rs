@@ -194,4 +194,93 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
     }
+
+    #[test]
+    fn core_agent_events_match_externally_tagged_json_contract() {
+        let delta = serde_json::to_value(AgentEvent::TextDelta {
+            text: "hello".into(),
+        })
+        .unwrap();
+        assert_eq!(delta, serde_json::json!({"TextDelta": {"text": "hello"}}));
+
+        let reasoning = serde_json::to_value(AgentEvent::ReasoningDelta {
+            text: "step 1".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            reasoning,
+            serde_json::json!({"ReasoningDelta": {"text": "step 1"}})
+        );
+
+        let tool_start = serde_json::to_value(AgentEvent::ToolCallStart {
+            call_id: "c1".into(),
+            name: "page_sentences".into(),
+            arguments_json: r#"{"indices":[0,1]}"#.into(),
+        })
+        .unwrap();
+        assert_eq!(
+            tool_start,
+            serde_json::json!({
+                "ToolCallStart": {
+                    "call_id": "c1",
+                    "name": "page_sentences",
+                    "arguments_json": "{\"indices\":[0,1]}"
+                }
+            })
+        );
+        assert!(tool_start["ToolCallStart"].get("tool_name").is_none());
+
+        let tool_result = serde_json::to_value(AgentEvent::ToolCallResult {
+            call_id: "c1".into(),
+            name: "page_sentences".into(),
+            ok: true,
+            output: "[0] First sentence.".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            tool_result,
+            serde_json::json!({
+                "ToolCallResult": {
+                    "call_id": "c1",
+                    "name": "page_sentences",
+                    "ok": true,
+                    "output": "[0] First sentence."
+                }
+            })
+        );
+
+        let completed = serde_json::to_value(AgentEvent::Completed {
+            final_text: "Summary ready.".into(),
+            usage: Some(UsageSummary {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            completed,
+            serde_json::json!({
+                "Completed": {
+                    "final_text": "Summary ready.",
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15
+                    }
+                }
+            })
+        );
+        assert!(completed["Completed"].get("text").is_none());
+
+        let failed = serde_json::to_value(AgentEvent::Failed {
+            message: "cancelled".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            failed,
+            serde_json::json!({"Failed": {"message": "cancelled"}})
+        );
+        assert!(failed["Failed"].get("kind").is_none());
+    }
 }

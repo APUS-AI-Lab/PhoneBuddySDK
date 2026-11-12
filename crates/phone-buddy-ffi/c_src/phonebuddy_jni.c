@@ -30,8 +30,9 @@ jint pb_jni_on_load(JavaVM *vm, void *reserved) {
 }
 
 static void webview_fetch_cb(const char *call_id, const char *request_json, void *user_data) {
-    (void)user_data;
-    PB_LOGD("[JNI] webview_fetch_cb invoked for call_id=%s", call_id ? call_id : "null");
+    jlong engine_ptr = (jlong)(intptr_t)user_data;
+    PB_LOGD("[JNI] webview_fetch_cb invoked for engine=%lld, call_id=%s",
+            (long long)engine_ptr, call_id ? call_id : "null");
     if (!g_vm || !g_agent_cls || !g_on_webview_fetch || !call_id || !request_json) {
         PB_LOGW("[JNI] webview_fetch_cb skipped (missing vm=%p, cls=%p, mid=%p)",
                 g_vm, g_agent_cls, g_on_webview_fetch);
@@ -55,7 +56,7 @@ static void webview_fetch_cb(const char *call_id, const char *request_json, void
     jstring j_call = (*env)->NewStringUTF(env, call_id);
     jstring j_req = (*env)->NewStringUTF(env, request_json);
     if (j_call && j_req) {
-        (*env)->CallStaticVoidMethod(env, g_agent_cls, g_on_webview_fetch, j_call, j_req);
+        (*env)->CallStaticVoidMethod(env, g_agent_cls, g_on_webview_fetch, engine_ptr, j_call, j_req);
         if ((*env)->ExceptionCheck(env)) {
             (*env)->ExceptionDescribe(env);
             (*env)->ExceptionClear(env);
@@ -271,14 +272,18 @@ void pb_jni_nativeSetWebViewCallback(
         if (g_agent_cls == NULL) {
             return;
         }
+    }
+    if (g_on_webview_fetch == NULL) {
         g_on_webview_fetch = (*env)->GetStaticMethodID(
-            env, g_agent_cls, "onWebViewFetch", "(Ljava/lang/String;Ljava/lang/String;)V"
+            env, g_agent_cls, "onWebViewFetch", "(JLjava/lang/String;Ljava/lang/String;)V"
         );
         if (g_on_webview_fetch == NULL) {
             return;
         }
     }
-    pb_engine_set_webview_callback((PbEngine *)engine_ptr, webview_fetch_cb, NULL);
+    pb_engine_set_webview_callback(
+        (PbEngine *)engine_ptr, webview_fetch_cb, (void *)(intptr_t)engine_ptr
+    );
 }
 
 void pb_jni_nativeClearWebViewCallback(
@@ -294,7 +299,7 @@ void pb_jni_nativeClearWebViewCallback(
 static jmethodID g_on_host_tool_request = NULL;
 
 static void host_tool_cb(const char *call_id, const char *name, const char *arguments_json, void *user_data) {
-    (void)user_data;
+    jlong engine_ptr = (jlong)(intptr_t)user_data;
     if (!g_vm || !g_agent_cls || !g_on_host_tool_request || !call_id || !name || !arguments_json) {
         return;
     }
@@ -315,8 +320,11 @@ static void host_tool_cb(const char *call_id, const char *name, const char *argu
     jstring j_name = (*env)->NewStringUTF(env, name);
     jstring j_args = (*env)->NewStringUTF(env, arguments_json);
     if (j_call && j_name && j_args) {
-        (*env)->CallStaticVoidMethod(env, g_agent_cls, g_on_host_tool_request, j_call, j_name, j_args);
+        (*env)->CallStaticVoidMethod(
+            env, g_agent_cls, g_on_host_tool_request, engine_ptr, j_call, j_name, j_args
+        );
         if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionDescribe(env);
             (*env)->ExceptionClear(env);
         }
     }
@@ -352,11 +360,53 @@ void pb_jni_nativeSetHostCallbacks(
     }
     if (g_on_host_tool_request == NULL) {
         g_on_host_tool_request = (*env)->GetStaticMethodID(
-            env, g_agent_cls, "onHostToolRequest", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
+            env, g_agent_cls, "onHostToolRequest", "(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V"
         );
         if (g_on_host_tool_request == NULL) return;
     }
-    pb_engine_set_host_callbacks((PbEngine *)engine_ptr, NULL, host_tool_cb, NULL);
+    pb_engine_set_host_callbacks(
+        (PbEngine *)engine_ptr, NULL, host_tool_cb, (void *)(intptr_t)engine_ptr
+    );
+}
+
+void pb_jni_nativeClearHostCallbacks(
+    JNIEnv *env, jclass clazz, jlong engine_ptr
+) {
+    (void)env;
+    (void)clazz;
+    if (engine_ptr != 0) {
+        pb_engine_set_host_callbacks((PbEngine *)engine_ptr, NULL, NULL, NULL);
+    }
+}
+
+void pb_jni_nativeSetHostTools(
+    JNIEnv *env, jclass clazz, jlong engine_ptr, jstring tools_json
+) {
+    (void)clazz;
+    if (engine_ptr == 0) {
+        return;
+    }
+    if (tools_json == NULL) {
+        jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
+        if (ex_cls != NULL) {
+            (*env)->ThrowNew(env, ex_cls, "toolsJson is null");
+        }
+        return;
+    }
+    const char *c_tools = (*env)->GetStringUTFChars(env, tools_json, NULL);
+    char *err_out = NULL;
+    int rc = pb_engine_set_host_tools((PbEngine *)engine_ptr, c_tools, &err_out);
+    (*env)->ReleaseStringUTFChars(env, tools_json, c_tools);
+    if (rc != 0 || err_out != NULL) {
+        const char *msg = err_out ? err_out : "pb_engine_set_host_tools failed";
+        jclass ex_cls = (*env)->FindClass(env, "java/lang/RuntimeException");
+        if (ex_cls != NULL) {
+            (*env)->ThrowNew(env, ex_cls, msg);
+        }
+        if (err_out != NULL) {
+            pb_string_free(err_out);
+        }
+    }
 }
 
 jint pb_jni_nativeHostToolResult(

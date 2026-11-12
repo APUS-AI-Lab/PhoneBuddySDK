@@ -211,7 +211,7 @@ else
   cp crates/phone-buddy-ffi/include/phone_buddy.h "$SDK_DIR/android/include/"
 fi
 cp examples/android/NativeAgent.kt "$SDK_DIR/android/wrapper/"
-cp examples/android/phonebuddy_jni.c "$SDK_DIR/android/wrapper/"
+cp crates/phone-buddy-ffi/c_src/phonebuddy_jni.c "$SDK_DIR/android/wrapper/"
 cp examples/android/README.md "$SDK_DIR/android/README.md"
 cp examples/android/MainActivity.kt "$SDK_DIR/android/examples/"
 

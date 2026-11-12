@@ -97,6 +97,22 @@ pub struct EngineConfig {
     /// Extra text appended to the system prompt (product persona etc).
     #[serde(default)]
     pub system_prompt_extra: Option<String>,
+    /// Optional full override for the default sandbox/coding system prompt.
+    /// When set to a non-empty string, replaces the built-in identity,
+    /// `<environment>`, `<action_safety>`, `<working>`, and `web_search`
+    /// prompt blocks (while still appending `system_prompt_extra` if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt_override: Option<String>,
+    /// Optional allowlist of built-in tool names retained in both the main and
+    /// subagent tool registries. `None` (default) retains all built-in tools;
+    /// `Some(vec![])` disables every built-in tool so only host tools remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_tools_allowlist: Option<Vec<String>>,
+    /// Whether conversation sessions are persisted as JSON files under
+    /// `<root_dir>/.phonebuddy/sessions`. Defaults to `true`. When `false`,
+    /// sessions are kept strictly in memory for the lifetime of the engine.
+    #[serde(default = "default_persist_sessions")]
+    pub persist_sessions: bool,
     /// Idle timeout for the LLM stream, in seconds (default: 300s, matching grok-build).
     #[serde(default = "default_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
@@ -175,6 +191,10 @@ fn default_supports_image_input() -> bool {
 }
 
 fn default_supports_audio_input() -> bool {
+    true
+}
+
+fn default_persist_sessions() -> bool {
     true
 }
 
@@ -278,6 +298,9 @@ impl Default for EngineConfig {
             x_search_options: None,
             agent_name: default_agent_name(),
             system_prompt_extra: None,
+            system_prompt_override: None,
+            builtin_tools_allowlist: None,
+            persist_sessions: default_persist_sessions(),
             stream_idle_timeout_secs: default_idle_timeout_secs(),
             max_retries: default_max_retries(),
             llm_mode: LlmMode::Http,
@@ -615,6 +638,39 @@ impl EngineConfigBuilder {
         self
     }
 
+    /// Override the built-in sandbox system prompt with a custom prompt.
+    pub fn system_prompt_override(mut self, prompt: impl Into<String>) -> Self {
+        self.config.system_prompt_override = Some(prompt.into());
+        self
+    }
+
+    /// Set or clear the optional full system prompt override.
+    pub fn system_prompt_override_opt(mut self, prompt: Option<String>) -> Self {
+        self.config.system_prompt_override = prompt;
+        self
+    }
+
+    /// Restrict built-in tools in both main and subagent registries to `tools`.
+    pub fn builtin_tools_allowlist(
+        mut self,
+        tools: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.config.builtin_tools_allowlist = Some(tools.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Set or clear the optional built-in tools allowlist.
+    pub fn builtin_tools_allowlist_opt(mut self, tools: Option<Vec<String>>) -> Self {
+        self.config.builtin_tools_allowlist = tools;
+        self
+    }
+
+    /// Control whether sessions are persisted to disk (`true` by default).
+    pub fn persist_sessions(mut self, persist: bool) -> Self {
+        self.config.persist_sessions = persist;
+        self
+    }
+
     /// Set streaming idle timeout in seconds.
     pub fn stream_idle_timeout_secs(mut self, secs: u64) -> Self {
         self.config.stream_idle_timeout_secs = secs;
@@ -812,5 +868,56 @@ mod tests {
         let decoded: EngineConfig = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.fallback_providers.len(), 1);
         assert_eq!(decoded.fallback_providers[0].model, "gpt-4o");
+    }
+
+    #[test]
+    fn browser_profile_fields_default_and_round_trip() {
+        let minimal_json = r#"{
+            "api_key": "k",
+            "base_url": "https://api.example.com/v1",
+            "model": "m",
+            "root_dir": "/tmp/pb"
+        }"#;
+        let default_cfg: EngineConfig = serde_json::from_str(minimal_json).unwrap();
+        assert!(default_cfg.builtin_tools_allowlist.is_none());
+        assert!(default_cfg.system_prompt_override.is_none());
+        assert!(default_cfg.persist_sessions);
+
+        let default_encoded = serde_json::to_value(&default_cfg).unwrap();
+        assert!(default_encoded.get("builtin_tools_allowlist").is_none());
+        assert!(default_encoded.get("system_prompt_override").is_none());
+        assert_eq!(default_encoded["persist_sessions"], true);
+
+        let browser_cfg = EngineConfig::builder()
+            .api_key("local")
+            .url("https://api.example.com/v1")
+            .model("qwen3.5-0.8b")
+            .builtin_tools_allowlist(["ask_user_question"])
+            .system_prompt_override("You are APUS Browser AI.")
+            .persist_sessions(false)
+            .build()
+            .unwrap();
+
+        assert_eq!(
+            browser_cfg.builtin_tools_allowlist,
+            Some(vec!["ask_user_question".to_string()])
+        );
+        assert_eq!(
+            browser_cfg.system_prompt_override.as_deref(),
+            Some("You are APUS Browser AI.")
+        );
+        assert!(!browser_cfg.persist_sessions);
+
+        let encoded = serde_json::to_string(&browser_cfg).unwrap();
+        let decoded: EngineConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.builtin_tools_allowlist,
+            Some(vec!["ask_user_question".to_string()])
+        );
+        assert_eq!(
+            decoded.system_prompt_override.as_deref(),
+            Some("You are APUS Browser AI.")
+        );
+        assert!(!decoded.persist_sessions);
     }
 }

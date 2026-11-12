@@ -261,7 +261,11 @@ impl PhoneBuddyEngine {
         sandbox: Arc<Sandbox>,
         buddy_runtime: Option<Arc<PhoneBuddyRuntime>>,
     ) -> EngineResult<Arc<Self>> {
-        let sessions = SessionStore::new(config.sessions_dir())?;
+        let sessions = if config.persist_sessions {
+            SessionStore::new(config.sessions_dir())?
+        } else {
+            SessionStore::new_in_memory()
+        };
         let plan_state = PlanState::new();
         let prompt = Arc::new(Mutex::new(PromptRuntime::from_config(&config)));
 
@@ -314,6 +318,9 @@ impl PhoneBuddyEngine {
             host_tools.clone(),
         ));
         subagent_registry.register(crate::tools::notification::arc(host_tools.clone()));
+        if let Some(ref allowlist) = config.builtin_tools_allowlist {
+            subagent_registry.retain_allowed(allowlist);
+        }
 
         let task_manager = Arc::new(crate::agent::task_manager::TaskManager::with_prompt(
             config.clone(),
@@ -360,6 +367,9 @@ impl PhoneBuddyEngine {
             task_manager.clone(),
             host_tools.clone(),
         ));
+        if let Some(ref allowlist) = config.builtin_tools_allowlist {
+            registry.retain_allowed(allowlist);
+        }
         let registry = Arc::new(registry);
 
         let runtime = shared_runtime()?;
@@ -910,7 +920,9 @@ impl PhoneBuddyEngine {
         };
 
         // Built-in tools take priority over host tools on name clash.
-        if name == "local_shell" || name == "local_shell_call" || call.kind == "local_shell" {
+        if (name == "local_shell" || name == "local_shell_call" || call.kind == "local_shell")
+            && self.tools.get("busybox").is_some()
+        {
             let ctx = ToolCtx {
                 sandbox: self.sandbox.clone(),
                 cancel: token.clone(),

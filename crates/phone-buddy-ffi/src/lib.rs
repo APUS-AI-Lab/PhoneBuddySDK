@@ -1000,50 +1000,52 @@ pub unsafe extern "C" fn pb_engine_set_host_callbacks(
     tool_cb: PbHostToolCallback,
     user_data: *mut c_void,
 ) {
-    let Some(engine) = engine.as_mut() else {
-        return;
-    };
-    engine.host_user_data = user_data;
+    catch_void(|| {
+        let Some(engine) = engine.as_mut() else {
+            return;
+        };
+        engine.host_user_data = user_data;
 
-    let llm_notify = llm_cb.map(|cb| {
-        let ud = user_data as usize;
-        std::sync::Arc::new(move |request_id: String, request_json: String| {
-            let Ok(id_c) = CString::new(request_id) else {
-                return;
-            };
-            let Ok(json_c) = CString::new(request_json) else {
-                return;
-            };
-            unsafe {
-                cb(id_c.as_ptr(), json_c.as_ptr(), ud as *mut c_void);
-            }
-        }) as phone_buddy::llm::HostLlmNotify
+        let llm_notify = llm_cb.map(|cb| {
+            let ud = user_data as usize;
+            std::sync::Arc::new(move |request_id: String, request_json: String| {
+                let Ok(id_c) = CString::new(request_id) else {
+                    return;
+                };
+                let Ok(json_c) = CString::new(request_json) else {
+                    return;
+                };
+                unsafe {
+                    cb(id_c.as_ptr(), json_c.as_ptr(), ud as *mut c_void);
+                }
+            }) as phone_buddy::llm::HostLlmNotify
+        });
+
+        let tool_notify = tool_cb.map(|cb| {
+            let ud = user_data as usize;
+            std::sync::Arc::new(move |call_id: String, name: String, args: String| {
+                let Ok(id_c) = CString::new(call_id) else {
+                    return;
+                };
+                let Ok(name_c) = CString::new(name) else {
+                    return;
+                };
+                let Ok(args_c) = CString::new(args) else {
+                    return;
+                };
+                unsafe {
+                    cb(
+                        id_c.as_ptr(),
+                        name_c.as_ptr(),
+                        args_c.as_ptr(),
+                        ud as *mut c_void,
+                    );
+                }
+            }) as phone_buddy::tools::HostToolNotify
+        });
+
+        engine.inner.set_host_callbacks(llm_notify, tool_notify);
     });
-
-    let tool_notify = tool_cb.map(|cb| {
-        let ud = user_data as usize;
-        std::sync::Arc::new(move |call_id: String, name: String, args: String| {
-            let Ok(id_c) = CString::new(call_id) else {
-                return;
-            };
-            let Ok(name_c) = CString::new(name) else {
-                return;
-            };
-            let Ok(args_c) = CString::new(args) else {
-                return;
-            };
-            unsafe {
-                cb(
-                    id_c.as_ptr(),
-                    name_c.as_ptr(),
-                    args_c.as_ptr(),
-                    ud as *mut c_void,
-                );
-            }
-        }) as phone_buddy::tools::HostToolNotify
-    });
-
-    engine.inner.set_host_callbacks(llm_notify, tool_notify);
 }
 
 /// Push one OpenAI-compatible chat-completion chunk for a host LLM request.
@@ -1164,24 +1166,26 @@ pub unsafe extern "C" fn pb_engine_set_host_tools(
     tools_json: *const c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let Some(engine) = engine.as_ref() else {
-        set_err(err_out, "engine is null".into());
-        return -1;
-    };
-    let Some(tools_json) = str_from(tools_json) else {
-        set_err(err_out, "tools_json is null or invalid".into());
-        return -2;
-    };
-    match phone_buddy::tools::host::HostToolHub::parse_tool_defs(tools_json) {
-        Ok(specs) => {
-            engine.inner.set_host_tools(specs);
-            0
+    catch_i32(|| {
+        let Some(engine) = engine.as_ref() else {
+            set_err(err_out, "engine is null".into());
+            return -1;
+        };
+        let Some(tools_json) = str_from(tools_json) else {
+            set_err(err_out, "tools_json is null or invalid".into());
+            return -2;
+        };
+        match phone_buddy::tools::host::HostToolHub::parse_tool_defs(tools_json) {
+            Ok(specs) => {
+                engine.inner.set_host_tools(specs);
+                0
+            }
+            Err(e) => {
+                set_err(err_out, e);
+                -3
+            }
         }
-        Err(e) => {
-            set_err(err_out, e);
-            -3
-        }
-    }
+    })
 }
 
 /// Complete a host tool call. `ok` is non-zero for success.
@@ -1193,22 +1197,24 @@ pub unsafe extern "C" fn pb_engine_host_tool_result(
     output: *const c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let Some(engine) = engine.as_ref() else {
-        set_err(err_out, "engine is null".into());
-        return -1;
-    };
-    let Some(call_id) = str_from(call_id) else {
-        set_err(err_out, "call_id is null or invalid".into());
-        return -2;
-    };
-    let output = str_from(output).unwrap_or("");
-    match engine.inner.host_tools().complete(call_id, ok != 0, output) {
-        Ok(()) => 0,
-        Err(e) => {
-            set_err(err_out, e);
-            -3
+    catch_i32(|| {
+        let Some(engine) = engine.as_ref() else {
+            set_err(err_out, "engine is null".into());
+            return -1;
+        };
+        let Some(call_id) = str_from(call_id) else {
+            set_err(err_out, "call_id is null or invalid".into());
+            return -2;
+        };
+        let output = str_from(output).unwrap_or("");
+        match engine.inner.host_tools().complete(call_id, ok != 0, output) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_err(err_out, e);
+                -3
+            }
         }
-    }
+    })
 }
 
 /// Register a host system WebView fetch callback.
@@ -1227,27 +1233,29 @@ pub unsafe extern "C" fn pb_engine_set_webview_callback(
     callback: PbWebViewFetchCallback,
     user_data: *mut c_void,
 ) {
-    let Some(engine) = engine.as_mut() else {
-        return;
-    };
-    engine.webview_user_data = user_data;
+    catch_void(|| {
+        let Some(engine) = engine.as_mut() else {
+            return;
+        };
+        engine.webview_user_data = user_data;
 
-    let notify = callback.map(|cb| {
-        let ud = user_data as usize;
-        std::sync::Arc::new(move |call_id: String, request_json: String| {
-            let Ok(id_c) = CString::new(call_id) else {
-                return;
-            };
-            let Ok(json_c) = CString::new(request_json) else {
-                return;
-            };
-            unsafe {
-                cb(id_c.as_ptr(), json_c.as_ptr(), ud as *mut c_void);
-            }
-        }) as phone_buddy::tools::WebViewFetchNotify
+        let notify = callback.map(|cb| {
+            let ud = user_data as usize;
+            std::sync::Arc::new(move |call_id: String, request_json: String| {
+                let Ok(id_c) = CString::new(call_id) else {
+                    return;
+                };
+                let Ok(json_c) = CString::new(request_json) else {
+                    return;
+                };
+                unsafe {
+                    cb(id_c.as_ptr(), json_c.as_ptr(), ud as *mut c_void);
+                }
+            }) as phone_buddy::tools::WebViewFetchNotify
+        });
+
+        engine.inner.set_webview_callback(notify);
     });
-
-    engine.inner.set_webview_callback(notify);
 }
 
 /// Complete a host WebView fetch. `ok` is non-zero for success; `output` is
@@ -1263,26 +1271,28 @@ pub unsafe extern "C" fn pb_engine_webview_result(
     output: *const c_char,
     err_out: *mut *mut c_char,
 ) -> i32 {
-    let Some(engine) = engine.as_ref() else {
-        set_err(err_out, "engine is null".into());
-        return -1;
-    };
-    let Some(call_id) = str_from(call_id) else {
-        set_err(err_out, "call_id is null or invalid".into());
-        return -2;
-    };
-    let output = str_from(output).unwrap_or("");
-    match engine
-        .inner
-        .webview_host()
-        .complete(call_id, ok != 0, output)
-    {
-        Ok(()) => 0,
-        Err(e) => {
-            set_err(err_out, e);
-            -3
+    catch_i32(|| {
+        let Some(engine) = engine.as_ref() else {
+            set_err(err_out, "engine is null".into());
+            return -1;
+        };
+        let Some(call_id) = str_from(call_id) else {
+            set_err(err_out, "call_id is null or invalid".into());
+            return -2;
+        };
+        let output = str_from(output).unwrap_or("");
+        match engine
+            .inner
+            .webview_host()
+            .complete(call_id, ok != 0, output)
+        {
+            Ok(()) => 0,
+            Err(e) => {
+                set_err(err_out, e);
+                -3
+            }
         }
-    }
+    })
 }
 
 /// Set or clear the system prompt extra text (Pal persona).
@@ -1464,6 +1474,13 @@ pub mod android_jni {
             session_id: *mut c_void,
         );
         fn pb_jni_nativeSetHostCallbacks(env: *mut c_void, clazz: *mut c_void, engine_ptr: i64);
+        fn pb_jni_nativeClearHostCallbacks(env: *mut c_void, clazz: *mut c_void, engine_ptr: i64);
+        fn pb_jni_nativeSetHostTools(
+            env: *mut c_void,
+            clazz: *mut c_void,
+            engine_ptr: i64,
+            tools_json: *mut c_void,
+        );
         fn pb_jni_nativeHostToolResult(
             env: *mut c_void,
             clazz: *mut c_void,
@@ -1638,6 +1655,25 @@ pub mod android_jni {
         engine_ptr: i64,
     ) {
         pb_jni_nativeSetHostCallbacks(env, clazz, engine_ptr);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn Java_org_phonebuddy_NativeAgent_nativeClearHostCallbacks(
+        env: *mut c_void,
+        clazz: *mut c_void,
+        engine_ptr: i64,
+    ) {
+        pb_jni_nativeClearHostCallbacks(env, clazz, engine_ptr);
+    }
+
+    #[no_mangle]
+    pub unsafe extern "C" fn Java_org_phonebuddy_NativeAgent_nativeSetHostTools(
+        env: *mut c_void,
+        clazz: *mut c_void,
+        engine_ptr: i64,
+        tools_json: *mut c_void,
+    ) {
+        pb_jni_nativeSetHostTools(env, clazz, engine_ptr, tools_json);
     }
 
     #[no_mangle]
@@ -2035,7 +2071,7 @@ mod tests {
     }
 
     unsafe extern "C" fn generate_done_cb(envelope_json: *const c_char, user_data: *mut c_void) {
-        let tx = &*(user_data as *const std::sync::mpsc::Sender<String>);
+        let tx = Box::from_raw(user_data as *mut std::sync::mpsc::Sender<String>);
         let s = if envelope_json.is_null() {
             String::new()
         } else {
@@ -2110,7 +2146,7 @@ mod tests {
                 runtime,
                 req.as_ptr(),
                 Some(generate_done_cb),
-                &tx as *const _ as *mut c_void,
+                Box::into_raw(Box::new(tx.clone())) as *mut c_void,
                 &mut err,
             );
             assert!(!op.is_null(), "expected operation id");
@@ -2162,7 +2198,7 @@ mod tests {
                 runtime,
                 req.as_ptr(),
                 Some(generate_done_cb),
-                &tx as *const _ as *mut c_void,
+                Box::into_raw(Box::new(tx.clone())) as *mut c_void,
                 &mut err,
             );
             assert!(!op.is_null());
@@ -2201,7 +2237,7 @@ mod tests {
                     runtime,
                     req.as_ptr(),
                     Some(generate_done_cb),
-                    &tx as *const _ as *mut c_void,
+                    Box::into_raw(Box::new(tx.clone())) as *mut c_void,
                     &mut err,
                 );
                 assert!(!op.is_null());
@@ -2245,7 +2281,7 @@ mod tests {
                 runtime,
                 req.as_ptr(),
                 Some(generate_done_cb),
-                &tx as *const _ as *mut c_void,
+                Box::into_raw(Box::new(tx.clone())) as *mut c_void,
                 &mut err,
             );
             assert!(!op.is_null());
@@ -2262,6 +2298,340 @@ mod tests {
                 "OperationCancelled",
                 "envelope={envelope}"
             );
+        }
+    }
+
+    struct ConcurrentHostRegistry {
+        calls_by_engine: std::sync::Mutex<std::collections::HashMap<usize, Vec<(String, String)>>>,
+        llm_step_by_engine: std::sync::Mutex<std::collections::HashMap<usize, u32>>,
+        captured_requests: std::sync::Mutex<std::collections::HashMap<usize, Vec<serde_json::Value>>>,
+    }
+
+    static CONCURRENT_HOST_REGISTRY: std::sync::OnceLock<ConcurrentHostRegistry> =
+        std::sync::OnceLock::new();
+
+    fn host_registry() -> &'static ConcurrentHostRegistry {
+        CONCURRENT_HOST_REGISTRY.get_or_init(|| ConcurrentHostRegistry {
+            calls_by_engine: std::sync::Mutex::new(std::collections::HashMap::new()),
+            llm_step_by_engine: std::sync::Mutex::new(std::collections::HashMap::new()),
+            captured_requests: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    unsafe extern "C" fn browser_host_llm_cb(
+        request_id: *const c_char,
+        request_json: *const c_char,
+        user_data: *mut c_void,
+    ) {
+        let engine_addr = user_data as usize;
+        let req_id = CStr::from_ptr(request_id).to_str().unwrap().to_string();
+        let envelope: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(request_json).to_str().unwrap()).unwrap();
+        let req_val = envelope
+            .get("request_json")
+            .cloned()
+            .unwrap_or(envelope);
+
+        let step = {
+            let reg = host_registry();
+            reg.captured_requests
+                .lock()
+                .unwrap()
+                .entry(engine_addr)
+                .or_default()
+                .push(req_val.clone());
+            let mut steps = reg.llm_step_by_engine.lock().unwrap();
+            let entry = steps.entry(engine_addr).or_insert(0);
+            let current = *entry;
+            *entry += 1;
+            current
+        };
+
+        let user_prompt = req_val["messages"]
+            .as_array()
+            .and_then(|msgs| msgs.iter().find(|m| m["role"] == "user"))
+            .map(|m| {
+                if let Some(s) = m["content"].as_str() {
+                    s.to_string()
+                } else if let Some(parts) = m["content"].as_array() {
+                    parts
+                        .iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+        let tab_tag = if user_prompt.contains("Tab-A") { "A" } else { "B" };
+
+        std::thread::spawn(move || unsafe {
+            let engine = engine_addr as *mut PbEngine;
+            let req_c = CString::new(req_id).unwrap();
+            let chunk_json = if step == 0 {
+                serde_json::json!({
+                    "id": format!("chatcmpl-{tab_tag}-1"),
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_{tab_tag}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "page_sentences",
+                                    "arguments": format!("{{\"tab\":\"{tab_tag}\"}}")
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string()
+            } else {
+                let tool_output = req_val["messages"]
+                    .as_array()
+                    .and_then(|msgs| msgs.iter().rfind(|m| m["role"] == "tool"))
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("");
+                serde_json::json!({
+                    "id": format!("chatcmpl-{tab_tag}-2"),
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "content": format!("Summary({tab_tag}): {tool_output}")
+                        },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string()
+            };
+            let chunk_c = CString::new(chunk_json).unwrap();
+            assert_eq!(
+                pb_engine_llm_push_chunk(
+                    engine,
+                    req_c.as_ptr(),
+                    chunk_c.as_ptr(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            assert_eq!(
+                pb_engine_llm_finish(engine, req_c.as_ptr(), std::ptr::null_mut()),
+                0
+            );
+        });
+    }
+
+    unsafe extern "C" fn browser_host_tool_cb(
+        call_id: *const c_char,
+        name: *const c_char,
+        arguments_json: *const c_char,
+        user_data: *mut c_void,
+    ) {
+        let engine_addr = user_data as usize;
+        let call_id_str = CStr::from_ptr(call_id).to_str().unwrap().to_string();
+        let name_str = CStr::from_ptr(name).to_str().unwrap().to_string();
+        let args_str = CStr::from_ptr(arguments_json).to_str().unwrap().to_string();
+
+        host_registry()
+            .calls_by_engine
+            .lock()
+            .unwrap()
+            .entry(engine_addr)
+            .or_default()
+            .push((name_str, args_str.clone()));
+
+        let args_val: serde_json::Value = serde_json::from_str(&args_str).unwrap();
+        let tab = args_val["tab"].as_str().unwrap_or("?").to_string();
+
+        std::thread::spawn(move || unsafe {
+            let engine = engine_addr as *mut PbEngine;
+            let call_c = CString::new(call_id_str).unwrap();
+            let out_c = CString::new(format!("[0] Sentence exclusively for {tab}")).unwrap();
+            assert_eq!(
+                pb_engine_host_tool_result(
+                    engine,
+                    call_c.as_ptr(),
+                    1,
+                    out_c.as_ptr(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn test_browser_profile_two_engines_isolate_host_tool_callbacks() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let make_cfg = |root: &std::path::Path| {
+            serde_json::json!({
+                "llm_mode": "host",
+                "model": "qwen3.5-0.8b",
+                "root_dir": root,
+                "builtin_tools_allowlist": [],
+                "system_prompt_override": "You are APUS Browser AI.",
+                "persist_sessions": false
+            })
+            .to_string()
+        };
+
+        let tools_schema = r#"[{
+            "type": "function",
+            "function": {
+                "name": "page_sentences",
+                "description": "Read extracted page sentences",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"tab": {"type": "string"}},
+                    "required": ["tab"]
+                }
+            }
+        }]"#;
+
+        unsafe {
+            let cfg_a = CString::new(make_cfg(dir_a.path())).unwrap();
+            let cfg_b = CString::new(make_cfg(dir_b.path())).unwrap();
+            let mut err: *mut c_char = std::ptr::null_mut();
+
+            let engine_a = pb_engine_new(cfg_a.as_ptr(), &mut err);
+            assert!(!engine_a.is_null() && err.is_null());
+            let engine_b = pb_engine_new(cfg_b.as_ptr(), &mut err);
+            assert!(!engine_b.is_null() && err.is_null());
+
+            let addr_a = engine_a as usize;
+            let addr_b = engine_b as usize;
+            assert_ne!(addr_a, addr_b);
+
+            // Invalid host tools JSON returns error cleanly without UB.
+            let bad_tools = CString::new("{not_an_array}").unwrap();
+            let mut bad_err: *mut c_char = std::ptr::null_mut();
+            assert_eq!(
+                pb_engine_set_host_tools(engine_a, bad_tools.as_ptr(), &mut bad_err),
+                -3
+            );
+            assert!(!bad_err.is_null());
+            pb_string_free(bad_err);
+
+            let tools_c = CString::new(tools_schema).unwrap();
+            assert_eq!(
+                pb_engine_set_host_tools(engine_a, tools_c.as_ptr(), &mut err),
+                0
+            );
+            assert!(err.is_null());
+            assert_eq!(
+                pb_engine_set_host_tools(engine_b, tools_c.as_ptr(), &mut err),
+                0
+            );
+            assert!(err.is_null());
+
+            // Pass engine pointer as user_data, matching phonebuddy_jni.c multi-instance routing.
+            pb_engine_set_host_callbacks(
+                engine_a,
+                Some(browser_host_llm_cb),
+                Some(browser_host_tool_cb),
+                engine_a as *mut c_void,
+            );
+            pb_engine_set_host_callbacks(
+                engine_b,
+                Some(browser_host_llm_cb),
+                Some(browser_host_tool_cb),
+                engine_b as *mut c_void,
+            );
+
+            let handle_a = std::thread::spawn(move || {
+                let sess = CString::new("sess_a").unwrap();
+                let msg = CString::new("Summarize Tab-A").unwrap();
+                let mut chat_err: *mut c_char = std::ptr::null_mut();
+                let out_ptr = pb_engine_chat(
+                    addr_a as *mut PbEngine,
+                    sess.as_ptr(),
+                    msg.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut chat_err,
+                );
+                assert!(!out_ptr.is_null() && chat_err.is_null());
+                let out_str = CStr::from_ptr(out_ptr).to_str().unwrap().to_string();
+                pb_string_free(out_ptr);
+                out_str
+            });
+
+            let handle_b = std::thread::spawn(move || {
+                let sess = CString::new("sess_b").unwrap();
+                let msg = CString::new("Summarize Tab-B").unwrap();
+                let mut chat_err: *mut c_char = std::ptr::null_mut();
+                let out_ptr = pb_engine_chat(
+                    addr_b as *mut PbEngine,
+                    sess.as_ptr(),
+                    msg.as_ptr(),
+                    None,
+                    std::ptr::null_mut(),
+                    &mut chat_err,
+                );
+                assert!(!out_ptr.is_null() && chat_err.is_null());
+                let out_str = CStr::from_ptr(out_ptr).to_str().unwrap().to_string();
+                pb_string_free(out_ptr);
+                out_str
+            });
+
+            let out_a: serde_json::Value =
+                serde_json::from_str(&handle_a.join().unwrap()).unwrap();
+            let out_b: serde_json::Value =
+                serde_json::from_str(&handle_b.join().unwrap()).unwrap();
+
+            assert_eq!(
+                out_a["final_text"],
+                "Summary(A): [0] Sentence exclusively for A"
+            );
+            assert_eq!(
+                out_b["final_text"],
+                "Summary(B): [0] Sentence exclusively for B"
+            );
+
+            // Verify strict per-engine callback isolation (no cross-talk).
+            let calls = host_registry().calls_by_engine.lock().unwrap();
+            assert_eq!(
+                calls.get(&addr_a).unwrap(),
+                &vec![("page_sentences".to_string(), r#"{"tab":"A"}"#.to_string())]
+            );
+            assert_eq!(
+                calls.get(&addr_b).unwrap(),
+                &vec![("page_sentences".to_string(), r#"{"tab":"B"}"#.to_string())]
+            );
+            drop(calls);
+
+            // Verify system_prompt_override and host-only tools on wire for both engines.
+            let reqs = host_registry().captured_requests.lock().unwrap();
+            for addr in [addr_a, addr_b] {
+                let first_req = &reqs.get(&addr).unwrap()[0];
+                assert_eq!(first_req["messages"][0]["role"], "system");
+                assert_eq!(
+                    first_req["messages"][0]["content"],
+                    "You are APUS Browser AI."
+                );
+                let tools = first_req["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0]["function"]["name"], "page_sentences");
+            }
+            drop(reqs);
+
+            // Verify persist_sessions=false wrote nothing under .phonebuddy.
+            assert!(!dir_a.path().join(".phonebuddy").exists());
+            assert!(!dir_b.path().join(".phonebuddy").exists());
+
+            // Clearing callbacks with null is safe.
+            pb_engine_set_host_callbacks(engine_a, None, None, std::ptr::null_mut());
+            pb_engine_set_host_callbacks(engine_b, None, None, std::ptr::null_mut());
+
+            pb_engine_free(engine_a);
+            pb_engine_free(engine_b);
         }
     }
 }

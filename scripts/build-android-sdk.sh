@@ -21,6 +21,11 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 command -v cargo >/dev/null 2>&1 || { echo "cargo not found; please install Rust first" >&2; exit 1; }
 
+# Fall back cleanly when sccache (configured in .cargo/config.toml) is not installed.
+if ! command -v sccache >/dev/null 2>&1 && [[ -z "${RUSTC_WRAPPER+x}" ]]; then
+  export RUSTC_WRAPPER=""
+fi
+
 # ── Locate NDK ──────────────────────────────────────────────────────────
 NDK="${ANDROID_NDK_HOME:-}"
 if [[ -z "$NDK" ]]; then
@@ -34,14 +39,48 @@ if [[ -z "$NDK" || ! -d "$NDK" ]]; then
   echo "Android NDK not found; please set ANDROID_NDK_HOME" >&2
   exit 1
 fi
-HOST_TAG="darwin-x86_64"
-[[ "$(uname -s)" == "Linux" ]] && HOST_TAG="linux-x86_64"
-NDK_BIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
-if [[ ! -d "$NDK_BIN" ]]; then
-  echo "NDK toolchain directory does not exist: $NDK_BIN" >&2
+PREBUILT_ROOT="$NDK/toolchains/llvm/prebuilt"
+HOST_TAG=""
+case "$(uname -s)" in
+  Darwin)
+    for tag in darwin-arm64 darwin-aarch64 darwin-x86_64; do
+      if [[ -d "$PREBUILT_ROOT/$tag/bin" ]]; then
+        HOST_TAG="$tag"
+        break
+      fi
+    done
+    ;;
+  Linux)
+    case "$(uname -m)" in
+      aarch64|arm64)
+        cand_tags=(linux-aarch64 linux-arm64 linux-x86_64)
+        ;;
+      *)
+        cand_tags=(linux-x86_64 linux-aarch64 linux-arm64)
+        ;;
+    esac
+    for tag in "${cand_tags[@]}"; do
+      if [[ -d "$PREBUILT_ROOT/$tag/bin" ]]; then
+        HOST_TAG="$tag"
+        break
+      fi
+    done
+    ;;
+esac
+if [[ -z "$HOST_TAG" ]]; then
+  for d in "$PREBUILT_ROOT"/*/bin; do
+    if [[ -d "$d" ]]; then
+      HOST_TAG="$(basename "$(dirname "$d")")"
+      break
+    fi
+  done
+fi
+NDK_BIN="$PREBUILT_ROOT/$HOST_TAG/bin"
+if [[ -z "$HOST_TAG" || ! -d "$NDK_BIN" ]]; then
+  echo "NDK toolchain directory does not exist under: $PREBUILT_ROOT" >&2
   exit 1
 fi
-echo "==> Using NDK: $NDK"
+echo "==> Using NDK: $NDK ($HOST_TAG)"
 
 declare -a ABIS
 if [[ $# -gt 0 ]]; then
@@ -88,11 +127,21 @@ for abi in "${ABIS[@]}"; do
   cc="$NDK_BIN/$(cc_for "$triple")"
   envname="$(echo "$triple" | tr '-' '_')"
   envupper="$(echo "$envname" | tr '[:lower:]' '[:upper:]')"
+  rustflags_var="CARGO_TARGET_${envupper}_RUSTFLAGS"
+  target_rustflags="$(printenv "$rustflags_var" 2>/dev/null || true)"
+  case "$triple" in
+    aarch64-linux-android|x86_64-linux-android)
+      if [[ "$target_rustflags" != *"max-page-size=16384"* ]]; then
+        target_rustflags="${target_rustflags:+$target_rustflags }-C link-arg=-Wl,-z,max-page-size=16384"
+      fi
+      ;;
+  esac
 
   echo "==> Building $abi ($triple)"
   env "CC_${envname}=$cc" \
       "AR_${envname}=$NDK_BIN/llvm-ar" \
       "CARGO_TARGET_${envupper}_LINKER=$cc" \
+      "${rustflags_var}=$target_rustflags" \
       "PATH=$NDK_BIN:$PATH" \
     cargo build -p phone-buddy-ffi --target "$triple" --release
 
@@ -109,8 +158,7 @@ cat <<'HELP'
 Android integration steps:
   1. Copy dist/android/jniLibs into app/src/main/jniLibs (or configure
      abiFilters).
-  2. Use the JNI bridge in examples/android/phonebuddy_jni.c (update the
-     package name, compile it into your CMake/ndk-build), or declare your
-     own native methods following the System.loadLibrary("phone_buddy_ffi")
-     pattern in examples/android/NativeAgent.kt.
+  2. Copy examples/android/NativeAgent.kt (package org.phonebuddy) into your
+     Android source tree. The JNI bridge (crates/phone-buddy-ffi/c_src/phonebuddy_jni.c)
+     is already compiled directly into libphone_buddy_ffi.so.
 HELP

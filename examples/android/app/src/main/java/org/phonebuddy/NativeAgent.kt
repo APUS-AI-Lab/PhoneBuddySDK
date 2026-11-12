@@ -55,15 +55,22 @@ data class StoredSessionData(
 
 class NativeAgent : AutoCloseable {
     private var enginePtr: Long = 0
+    @Volatile
     private var hostToolListener: HostToolListener? = null
 
     constructor(configJson: String, context: Context? = null) {
         enginePtr = nativeNewEngine(configJson)
+        if (enginePtr != 0L) {
+            activeAgents[enginePtr] = this
+        }
         context?.let { enableSystemWebView(it) }
     }
 
     internal constructor(existingPtr: Long, context: Context? = null) {
         enginePtr = existingPtr
+        if (enginePtr != 0L) {
+            activeAgents[enginePtr] = this
+        }
         context?.let { enableSystemWebView(it) }
     }
 
@@ -196,13 +203,27 @@ class NativeAgent : AutoCloseable {
     }
 
     /**
+     * Register or replace host-provided tool schemas from an OpenAI tools JSON array.
+     * Pass `"[]"` to clear host tools.
+     */
+    fun setHostTools(toolsJson: String) {
+        check(enginePtr != 0L) { "Engine closed" }
+        nativeSetHostTools(enginePtr, toolsJson)
+    }
+
+    /**
      * Register listener for host tools and ask_user_question clarification requests.
+     * Pass null to clear the listener and detach native host callbacks for this engine.
      */
     fun setHostToolListener(listener: HostToolListener?) {
         check(enginePtr != 0L) { "Engine closed" }
         this.hostToolListener = listener
-        activeAgents[enginePtr] = this
-        nativeSetHostCallbacks(enginePtr)
+        if (listener != null) {
+            activeAgents[enginePtr] = this
+            nativeSetHostCallbacks(enginePtr)
+        } else {
+            nativeClearHostCallbacks(enginePtr)
+        }
     }
 
     fun completeHostTool(callId: String, ok: Boolean, output: String): Boolean {
@@ -236,7 +257,9 @@ class NativeAgent : AutoCloseable {
     override fun close() {
         if (enginePtr != 0L) {
             activeAgents.remove(enginePtr)
+            hostToolListener = null
             SystemWebViewHost.detach(this)
+            nativeClearHostCallbacks(enginePtr)
             nativeClearWebViewCallback(enginePtr)
             nativeFreeEngine(enginePtr)
             enginePtr = 0L
@@ -280,6 +303,12 @@ class NativeAgent : AutoCloseable {
         private external fun nativeSetHostCallbacks(enginePtr: Long)
 
         @JvmStatic
+        private external fun nativeClearHostCallbacks(enginePtr: Long)
+
+        @JvmStatic
+        private external fun nativeSetHostTools(enginePtr: Long, toolsJson: String)
+
+        @JvmStatic
         private external fun nativeHostToolResult(
             enginePtr: Long,
             callId: String,
@@ -288,14 +317,25 @@ class NativeAgent : AutoCloseable {
         ): Int
 
         @JvmStatic
-        fun onWebViewFetch(callId: String, requestJson: String) {
-            SystemWebViewHost.onFetch(callId, requestJson)
+        fun onWebViewFetch(enginePtr: Long, callId: String, requestJson: String) {
+            val agent = activeAgents[enginePtr]
+            if (agent == null) {
+                if (enginePtr != 0L) {
+                    nativeWebViewResult(enginePtr, callId, 0, "no active NativeAgent for engine")
+                }
+                return
+            }
+            SystemWebViewHost.onFetch(agent, callId, requestJson)
         }
 
         @JvmStatic
-        fun onHostToolRequest(callId: String, name: String, argumentsJson: String) {
-            for (agent in activeAgents.values) {
-                agent.hostToolListener?.onHostToolRequest(callId, name, argumentsJson)
+        fun onHostToolRequest(enginePtr: Long, callId: String, name: String, argumentsJson: String) {
+            val agent = activeAgents[enginePtr]
+            val listener = agent?.hostToolListener
+            if (agent != null && listener != null) {
+                listener.onHostToolRequest(callId, name, argumentsJson)
+            } else if (enginePtr != 0L) {
+                nativeHostToolResult(enginePtr, callId, 0, "no HostToolListener registered for engine")
             }
         }
 
@@ -396,10 +436,7 @@ class NativeRuntime(routingJson: String, rootDir: String) : AutoCloseable {
 private object SystemWebViewHost {
     private const val TAG = "PhoneBuddy-WebView"
     private val main = Handler(Looper.getMainLooper())
-    @Volatile
-    private var agent: NativeAgent? = null
-    @Volatile
-    private var appContext: Context? = null
+    private val contexts = java.util.concurrent.ConcurrentHashMap<NativeAgent, Context>()
     private var webView: WebView? = null
     private var webViewOwner: NativeAgent? = null
     private var pendingCallId: String? = null
@@ -408,18 +445,13 @@ private object SystemWebViewHost {
 
     @JvmStatic
     fun install(owner: NativeAgent, context: Context) {
-        agent = owner
-        appContext = context.applicationContext
+        contexts[owner] = context.applicationContext
         Log.i(TAG, "Installed SystemWebViewHost for agent")
     }
 
     @JvmStatic
     fun detach(owner: NativeAgent) {
-        val wasInstalledOwner = agent === owner
-        if (wasInstalledOwner) {
-            agent = null
-            appContext = null
-        }
+        val wasInstalledOwner = contexts.remove(owner) != null
         main.post {
             if (pendingOwner === owner) {
                 timeoutRunnable?.let { main.removeCallbacks(it) }
@@ -435,17 +467,17 @@ private object SystemWebViewHost {
     }
 
     @JvmStatic
-    fun onFetch(callId: String, requestJson: String) {
+    fun onFetch(owner: NativeAgent, callId: String, requestJson: String) {
         Log.d(TAG, "onFetch callback received from native engine: callId=$callId")
-        main.post { start(callId, requestJson) }
+        main.post { start(owner, callId, requestJson) }
     }
 
-    private fun start(callId: String, requestJson: String) {
+    private fun start(owner: NativeAgent, callId: String, requestJson: String) {
         failPending("superseded by a newer WebView fetch")
-        val owner = agent
-        val context = appContext
-        if (owner == null || context == null) {
-            Log.w(TAG, "Cannot start WebView fetch (owner=$owner, context=$context)")
+        val context = contexts[owner]
+        if (context == null) {
+            Log.w(TAG, "Cannot start WebView fetch (owner=$owner, context=null)")
+            owner.completeWebView(callId, false, "SystemWebViewHost is not installed for engine")
             return
         }
 

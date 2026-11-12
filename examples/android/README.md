@@ -4,9 +4,10 @@ This directory contains example code for integrating PhoneBuddy SDK on Android.
 
 ## Files
 
-- **NativeAgent.kt** - Kotlin JNI wrapper class
-- **phonebuddy_jni.c** - JNI bridge C code
+- **NativeAgent.kt** - Kotlin JNI wrapper class (`package org.phonebuddy`)
 - **MainActivity.kt** - complete Jetpack Compose demo app
+
+> Note: The C JNI bridge (`crates/phone-buddy-ffi/c_src/phonebuddy_jni.c`) is compiled directly into `libphone_buddy_ffi.so` during the Android SDK build.
 
 ## One-Click Build APK & Install to Phone
 
