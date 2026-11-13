@@ -27,8 +27,10 @@ pub const DEFAULT_PENALTY_WINDOW_SECS: u64 = 3600;
 pub const DEFAULT_ABSENT_PROVIDER_RETENTION_SECS: u64 = 24 * 3600;
 /// Scheme for in-process host LLM providers.
 pub const HOST_LLM_SCHEME: &str = "host";
-/// The only host LLM label registered in this release.
+/// Host LLM label for the in-process llama.rn runtime.
 pub const HOST_LLM_LLAMA_RN: &str = "llama-rn";
+/// Host LLM label for the in-process MNN runtime.
+pub const HOST_LLM_MNN: &str = "mnn";
 /// Historic HTTP connect timeout when `connect_timeout_ms` is unset.
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 
@@ -338,7 +340,7 @@ pub fn is_host_base_url(raw: &str) -> bool {
     raw.trim().starts_with("host://")
 }
 
-/// Strict `host://<label>` parser. This release only accepts `llama-rn`.
+/// Strict `host://<label>` parser. Accepts `llama-rn` and `mnn`.
 pub fn parse_host_provider_label(raw: &str) -> Result<String, String> {
     let raw = raw.trim();
     let url = url::Url::parse(raw).map_err(|e| format!("invalid host URL '{raw}': {e}"))?;
@@ -366,7 +368,7 @@ pub fn parse_host_provider_label(raw: &str) -> Result<String, String> {
     let host = url
         .host_str()
         .ok_or_else(|| format!("host URL missing label: {raw}"))?;
-    if host != HOST_LLM_LLAMA_RN {
+    if host != HOST_LLM_LLAMA_RN && host != HOST_LLM_MNN {
         return Err(format!("unknown host LLM label '{host}'"));
     }
     Ok(host.to_string())
@@ -804,6 +806,21 @@ mod tests {
         assert!(parse_host_provider_label("host://llama-rn/extra")
             .unwrap_err()
             .contains("path"));
+        assert!(parse_host_provider_label("host://user@mnn")
+            .unwrap_err()
+            .contains("userinfo"));
+        assert!(parse_host_provider_label("host://mnn:8080")
+            .unwrap_err()
+            .contains("port"));
+        assert!(parse_host_provider_label("host://mnn?x=1")
+            .unwrap_err()
+            .contains("query"));
+        assert!(parse_host_provider_label("host://mnn#frag")
+            .unwrap_err()
+            .contains("fragment"));
+        assert!(parse_host_provider_label("host://mnn/extra")
+            .unwrap_err()
+            .contains("path"));
         assert_eq!(
             parse_host_provider_label("host://llama-rn").unwrap(),
             "llama-rn"
@@ -812,6 +829,8 @@ mod tests {
             parse_host_provider_label("host://llama-rn/").unwrap(),
             "llama-rn"
         );
+        assert_eq!(parse_host_provider_label("host://mnn").unwrap(), "mnn");
+        assert_eq!(parse_host_provider_label("host://mnn/").unwrap(), "mnn");
     }
 
     #[test]
