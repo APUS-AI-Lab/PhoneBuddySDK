@@ -1098,21 +1098,62 @@ public enum PhoneBuddyError: Error, LocalizedError, CustomStringConvertible {
 
 /// Hidden WKWebView used by `web_search` so DuckDuckGo sees system WebKit TLS.
 private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
+    private struct QueuedFetch {
+        let callId: String
+        let requestJson: String
+    }
+
+    /// Quiet-period probe. Returns how many consecutive polls saw no DOM mutations after load.
+    private static let settleJS = """
+    (function(){
+      var root = document.documentElement;
+      if (!root) return 0;
+      if (!window.__pbObs) {
+        window.__pbChanges = 0;
+        window.__pbStable = 0;
+        window.__pbLast = 0;
+        window.__pbObs = new MutationObserver(function(){ window.__pbChanges++; });
+        window.__pbObs.observe(root, {subtree:true, childList:true, attributes:true, characterData:true});
+      }
+      if (document.readyState !== 'complete' || window.__pbChanges !== window.__pbLast) {
+        window.__pbStable = 0;
+        window.__pbLast = window.__pbChanges;
+        return 0;
+      }
+      window.__pbStable++;
+      return window.__pbStable;
+    })()
+    """
+
     private var engine: OpaquePointer?
     private var webView: WKWebView?
+    private var queue: [QueuedFetch] = []
+    private var active = false
     private var pendingCallId: String?
     private var pendingTimeout: DispatchWorkItem?
+    private var settleWork: DispatchWorkItem?
+    private var settleStarted = Date()
+    private var settleGeneration = 0
+    private var pageFinished = false
+    private var capturing = false
     private var timeoutMs: UInt64 = 20_000
 
     func shutdown() {
-        pendingTimeout?.cancel()
-        pendingTimeout = nil
-        pendingCallId = nil
-        engine = nil
+        let stop = {
+            self.pendingTimeout?.cancel()
+            self.pendingTimeout = nil
+            self.settleWork?.cancel()
+            self.settleWork = nil
+            self.queue.removeAll()
+            self.active = false
+            self.pendingCallId = nil
+            self.engine = nil
+            self.teardownWebView()
+        }
         if Thread.isMainThread {
-            teardownWebView()
+            stop()
         } else {
-            DispatchQueue.main.sync { teardownWebView() }
+            DispatchQueue.main.sync(execute: stop)
         }
     }
 
@@ -1138,19 +1179,29 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
 
     private func handle(callId: String, requestJson: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.start(callId: callId, requestJson: requestJson)
+            guard let self else { return }
+            self.queue.append(QueuedFetch(callId: callId, requestJson: requestJson))
+            self.drain()
         }
     }
 
-    private func start(callId: String, requestJson: String) {
-        failPending("superseded by a newer WebView fetch")
+    /// One WebView is shared. Later fetches wait instead of cancelling the one in flight.
+    private func drain() {
+        guard !active, !queue.isEmpty else { return }
+        let job = queue.removeFirst()
+        active = true
+        start(callId: job.callId, requestJson: job.requestJson)
+    }
 
+    private func start(callId: String, requestJson: String) {
         guard let data = requestJson.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let urlString = obj["url"] as? String,
               let url = URL(string: urlString)
         else {
             complete(callId: callId, ok: false, output: "invalid WebView request JSON")
+            active = false
+            drain()
             return
         }
 
@@ -1161,6 +1212,8 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
         }
 
         pendingCallId = callId
+        pageFinished = false
+        capturing = false
         let webView = ensureWebView()
 
         var request = URLRequest(url: url)
@@ -1178,7 +1231,12 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
         }
 
         let timeout = DispatchWorkItem { [weak self] in
-            self?.finish(ok: false, output: "WKWebView navigation timed out")
+            guard let self else { return }
+            if self.pageFinished, !self.capturing, let webView = self.webView, self.pendingCallId == callId {
+                self.captureHTML(webView, callId: callId, generation: self.settleGeneration)
+            } else if !self.capturing {
+                self.finish(ok: false, output: "WKWebView navigation timed out")
+            }
         }
         pendingTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + Double(timeoutMs) / 1000.0, execute: timeout)
@@ -1194,7 +1252,6 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
         webView.navigationDelegate = self
-        webView.isHidden = true
         attachToKeyWindow(webView)
         self.webView = webView
         return webView
@@ -1206,13 +1263,50 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }
         guard let window else { return }
-        webView.frame = CGRect(x: -4, y: -4, width: 2, height: 2)
+        // Offscreen, but a real phone viewport so below-the-fold sections still lay out.
+        webView.frame = CGRect(x: -2000, y: 0, width: 390, height: 844)
         webView.alpha = 0.01
         window.addSubview(webView)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === self.webView, let callId = pendingCallId else { return }
+        pageFinished = true
+        settleStarted = Date()
+        settleGeneration += 1
+        pollSettle(webView, callId: callId, generation: settleGeneration)
+    }
+
+    private func pollSettle(_ webView: WKWebView, callId: String, generation: Int) {
+        guard webView === self.webView, pendingCallId == callId, !capturing, generation == settleGeneration else { return }
+        let elapsed = Date().timeIntervalSince(settleStarted)
+        if elapsed >= 2.5 {
+            captureHTML(webView, callId: callId, generation: generation)
+            return
+        }
+        webView.evaluateJavaScript(Self.settleJS) { [weak self, weak webView] result, _ in
+            guard let self, let webView, webView === self.webView, self.pendingCallId == callId, !self.capturing, generation == self.settleGeneration else {
+                return
+            }
+            let stable = (result as? NSNumber)?.intValue ?? 0
+            if stable >= 2 {
+                self.captureHTML(webView, callId: callId, generation: generation)
+            } else {
+                let work = DispatchWorkItem { [weak self, weak webView] in
+                    guard let self, let webView else { return }
+                    self.pollSettle(webView, callId: callId, generation: generation)
+                }
+                self.settleWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+            }
+        }
+    }
+
+    private func captureHTML(_ webView: WKWebView, callId: String, generation: Int) {
+        guard !capturing, pendingCallId == callId, webView === self.webView, generation == settleGeneration else { return }
+        capturing = true
+        settleWork?.cancel()
+        settleWork = nil
         webView.evaluateJavaScript("document.documentElement.outerHTML") { [weak self, weak webView] result, error in
             guard let self,
                   let webView,
@@ -1243,19 +1337,16 @@ private final class SystemWebViewHost: NSObject, WKNavigationDelegate {
     private func finish(ok: Bool, output: String) {
         guard let callId = pendingCallId else { return }
         pendingCallId = nil
+        pageFinished = false
+        capturing = false
         pendingTimeout?.cancel()
         pendingTimeout = nil
+        settleWork?.cancel()
+        settleWork = nil
         teardownWebView()
         complete(callId: callId, ok: ok, output: output)
-    }
-
-    private func failPending(_ message: String) {
-        guard let callId = pendingCallId else { return }
-        pendingCallId = nil
-        pendingTimeout?.cancel()
-        pendingTimeout = nil
-        teardownWebView()
-        complete(callId: callId, ok: false, output: message)
+        active = false
+        drain()
     }
 
     private func complete(callId: String, ok: Bool, output: String) {

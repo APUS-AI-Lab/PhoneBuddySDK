@@ -36,6 +36,12 @@ pub const DEFAULT_MAX_CHARS: usize = 15_360;
 const WEB_FETCH_DIR: &str = ".phonebuddy/web_fetch";
 /// Max response body (10 MB).
 pub const MAX_CONTENT_LENGTH: usize = MAX_WEB_BODY_LENGTH;
+/// WebView documents at least this large already include the server HTML.
+/// Smaller documents are compared with the HTTP body so a spinner shell
+/// cannot hide the full page.
+const RICH_WEBVIEW_HTML_BYTES: usize = 1_500_000;
+/// Host WebView budget. Includes time to wait for the DOM to settle after load.
+const WEBVIEW_TIMEOUT_MS: u64 = 30_000;
 /// Max redirects (10).
 pub const MAX_REDIRECTS: usize = 10;
 
@@ -156,7 +162,7 @@ impl Tool for WebFetchTool {
                 method: "GET".to_string(),
                 headers,
                 body: String::new(),
-                timeout_ms: 20_000,
+                timeout_ms: WEBVIEW_TIMEOUT_MS,
             };
             match self.webview.fetch(webview_req, &ctx.cancel).await {
                 Ok(html) => {
@@ -184,116 +190,38 @@ impl Tool for WebFetchTool {
             );
         }
 
-        // 2. If WebView fetch wasn't available or returned empty, fetch via reqwest HTTP client
-        let html_content = match html_content_opt {
-            Some(html) => html,
-            None => {
-                tracing::info!(
-                    "[web_fetch] Sending HTTP GET request via reqwest client (curl-equivalent): url='{url_str}', user_agent='{active_ua}'"
-                );
-                let primary_fp = BrowserFingerprint {
-                    user_agent: if is_custom_ua {
-                        base_fp.user_agent
-                    } else {
-                        base_fp.user_agent
-                    },
-                    sec_ch_ua: if is_custom_ua { None } else { base_fp.sec_ch_ua },
-                    sec_ch_ua_platform: if is_custom_ua { None } else { base_fp.sec_ch_ua_platform },
-                    sec_ch_ua_mobile: if is_custom_ua { None } else { base_fp.sec_ch_ua_mobile },
-                    accept: base_fp.accept,
-                    accept_language: base_fp.accept_language,
-                };
-
-                let req = apply_browser_headers(
-                    self.client.get(url.clone()),
-                    &primary_fp,
-                    "none",
-                    None,
-                );
-                let req = if is_custom_ua {
-                    req.header("User-Agent", &active_ua)
-                } else {
-                    req
-                };
-
-                let mut response = match req.send().await {
-                    Ok(res) => res,
-                    Err(err) => {
-                        let reason = if err.is_timeout() {
-                            "连接超时"
-                        } else if err.is_connect() {
-                            "连接失败 (无法连接到目标服务器)"
+        // A non-empty WebView document is not enough. Shells and challenge
+        // pages are shorter than the HTTP body and must not hide it.
+        let html_content = if html_content_opt
+            .as_ref()
+            .is_some_and(|html| webview_html_is_rich(html))
+        {
+            html_content_opt.unwrap()
+        } else {
+            match self
+                .fetch_via_http(&url, &url_str, &active_ua, is_custom_ua)
+                .await
+            {
+                Ok(http_html) => match html_content_opt {
+                    Some(webview_html) => choose_richer_html(webview_html, http_html),
+                    None => http_html,
+                },
+                Err(message) => {
+                    if let Some(webview_html) = html_content_opt {
+                        if !webview_html.trim().is_empty()
+                            && !webview_html_is_interstitial(&webview_html)
+                        {
+                            tracing::warn!(
+                                "[web_fetch] HTTP fallback failed ({message}); using WebView HTML"
+                            );
+                            webview_html
                         } else {
-                            "网络请求失败"
-                        };
-                        return Ok(ToolOutput::new(format!(
-                            "[WebFetch Error]: 网页访问失败: {reason} ({err})"
-                        )));
-                    }
-                };
-
-                // Anti-bot retry: If primary platform fingerprint encounters 403 / 429 / 503 challenge,
-                // attempt one retry using the secondary desktop Chrome fingerprint with Cache-Control headers.
-                let mut status = response.status();
-                if !is_custom_ua
-                    && (status == reqwest::StatusCode::FORBIDDEN
-                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
-                {
-                    let fallback_fp = get_fallback_fingerprint();
-                    let retry_req = apply_browser_headers(
-                        self.client.get(url.clone()),
-                        &fallback_fp,
-                        "none",
-                        Some("max-age=0"),
-                    );
-                    if let Ok(retry_res) = retry_req.send().await {
-                        if retry_res.status().is_success() {
-                            response = retry_res;
-                            status = response.status();
+                            return Ok(ToolOutput::new(message));
                         }
+                    } else {
+                        return Ok(ToolOutput::new(message));
                     }
                 }
-
-                // Re-check final URL after redirects (same SSRF policy).
-                if let Some(final_url) = response.url().host_str().map(|_| response.url().clone()) {
-                    if let Err(e) = check_ssrf(&final_url, self.allow_local).await {
-                        return Ok(ToolOutput::new(format!("[WebFetch Error]: {e}")));
-                    }
-                }
-
-                if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Ok(ToolOutput::new(format!(
-                        "[WebFetch Anti-Bot Block]: Target URL '{url_str}' returned HTTP {status} (Anti-bot / Cloudflare challenge). Consider using `web_search` or searching for alternative mirror URLs."
-                    )));
-                }
-
-                if !status.is_success() {
-                    return Ok(ToolOutput::new(format!(
-                        "[WebFetch Error]: Server returned HTTP status {status} for URL '{url_str}'."
-                    )));
-                }
-
-                let raw_bytes = match response.bytes().await {
-                    Ok(bytes) => bytes,
-                    Err(err) => {
-                        return Ok(ToolOutput::new(format!(
-                            "[WebFetch Error]: 网页读取失败: error decoding response body ({err})"
-                        )));
-                    }
-                };
-                tracing::info!(
-                    "[web_fetch] HTTP client response received: url='{url_str}', status={status}, body_bytes={}",
-                    raw_bytes.len()
-                );
-                if raw_bytes.len() > MAX_CONTENT_LENGTH {
-                    return Ok(ToolOutput::new(format!(
-                        "[WebFetch Error]: Response body {} bytes exceeds max {MAX_CONTENT_LENGTH}",
-                        raw_bytes.len()
-                    )));
-                }
-
-                decode_bytes_to_string(&raw_bytes)
             }
         };
 
@@ -311,6 +239,177 @@ impl Tool for WebFetchTool {
         let formatted = format!("URL: {}\n\n{}", url_str, result_text);
         let output = present_fetched_content(&formatted, max_chars, &ctx.sandbox);
         Ok(ToolOutput::new(output))
+    }
+}
+
+impl WebFetchTool {
+    async fn fetch_via_http(
+        &self,
+        url: &url::Url,
+        url_str: &str,
+        active_ua: &str,
+        is_custom_ua: bool,
+    ) -> Result<String, String> {
+        tracing::info!(
+            "[web_fetch] Sending HTTP GET request via reqwest client (curl-equivalent): url='{url_str}', user_agent='{active_ua}'"
+        );
+        let base_fp = get_platform_fingerprint();
+        let primary_fp = BrowserFingerprint {
+            user_agent: base_fp.user_agent,
+            sec_ch_ua: if is_custom_ua { None } else { base_fp.sec_ch_ua },
+            sec_ch_ua_platform: if is_custom_ua {
+                None
+            } else {
+                base_fp.sec_ch_ua_platform
+            },
+            sec_ch_ua_mobile: if is_custom_ua {
+                None
+            } else {
+                base_fp.sec_ch_ua_mobile
+            },
+            accept: base_fp.accept,
+            accept_language: base_fp.accept_language,
+        };
+
+        let req = apply_browser_headers(self.client.get(url.clone()), &primary_fp, "none", None);
+        let req = if is_custom_ua {
+            req.header("User-Agent", active_ua)
+        } else {
+            req
+        };
+
+        let mut response = match req.send().await {
+            Ok(res) => res,
+            Err(err) => {
+                let reason = if err.is_timeout() {
+                    "连接超时"
+                } else if err.is_connect() {
+                    "连接失败 (无法连接到目标服务器)"
+                } else {
+                    "网络请求失败"
+                };
+                return Err(format!("[WebFetch Error]: 网页访问失败: {reason} ({err})"));
+            }
+        };
+
+        // Anti-bot retry: If primary platform fingerprint encounters 403 / 429 / 503 challenge,
+        // attempt one retry using the secondary desktop Chrome fingerprint with Cache-Control headers.
+        let mut status = response.status();
+        if !is_custom_ua
+            && (status == reqwest::StatusCode::FORBIDDEN
+                || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        {
+            let fallback_fp = get_fallback_fingerprint();
+            let retry_req = apply_browser_headers(
+                self.client.get(url.clone()),
+                &fallback_fp,
+                "none",
+                Some("max-age=0"),
+            );
+            if let Ok(retry_res) = retry_req.send().await {
+                if retry_res.status().is_success() {
+                    response = retry_res;
+                    status = response.status();
+                }
+            }
+        }
+
+        // Re-check final URL after redirects (same SSRF policy).
+        if let Some(final_url) = response.url().host_str().map(|_| response.url().clone()) {
+            if let Err(e) = check_ssrf(&final_url, self.allow_local).await {
+                return Err(format!("[WebFetch Error]: {e}"));
+            }
+        }
+
+        if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(format!(
+                "[WebFetch Anti-Bot Block]: Target URL '{url_str}' returned HTTP {status} (Anti-bot / Cloudflare challenge). Consider using `web_search` or searching for alternative mirror URLs."
+            ));
+        }
+
+        if !status.is_success() {
+            return Err(format!(
+                "[WebFetch Error]: Server returned HTTP status {status} for URL '{url_str}'."
+            ));
+        }
+
+        let raw_bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(format!(
+                    "[WebFetch Error]: 网页读取失败: error decoding response body ({err})"
+                ));
+            }
+        };
+        tracing::info!(
+            "[web_fetch] HTTP client response received: url='{url_str}', status={status}, body_bytes={}",
+            raw_bytes.len()
+        );
+        if raw_bytes.len() > MAX_CONTENT_LENGTH {
+            return Err(format!(
+                "[WebFetch Error]: Response body {} bytes exceeds max {MAX_CONTENT_LENGTH}",
+                raw_bytes.len()
+            ));
+        }
+
+        Ok(decode_bytes_to_string(&raw_bytes))
+    }
+}
+
+/// True when the WebView document is large enough to skip the HTTP comparison.
+fn webview_html_is_rich(html: &str) -> bool {
+    html.len() >= RICH_WEBVIEW_HTML_BYTES && !webview_html_is_interstitial(html)
+}
+
+fn webview_html_is_interstitial(html: &str) -> bool {
+    let end = html.len().min(8_000);
+    let head = html.get(..end).unwrap_or(html).to_ascii_lowercase();
+    head.contains("cf-browser-verification")
+        || head.contains("just a moment")
+        || head.contains("attention required! | cloudflare")
+        || head.contains("/cdn-cgi/challenge-platform")
+}
+
+/// Visible-character count, treating everything inside `<...>` as a tag.
+/// Used only to compare two copies of the same page.
+fn visible_text_len(html: &str) -> usize {
+    let mut len = 0usize;
+    let mut in_tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag && !c.is_whitespace() => len += 1,
+            _ => {}
+        }
+    }
+    len
+}
+
+/// Keep the copy that has more page text. A short WebView shell loses to the
+/// HTTP document; a hydrated WebView that rendered extra sections wins.
+fn choose_richer_html(webview: String, http: String) -> String {
+    if webview_html_is_interstitial(&webview) {
+        tracing::info!(
+            "[web_fetch] WebView HTML looks like an interstitial; using HTTP body ({} bytes)",
+            http.len()
+        );
+        return http;
+    }
+    let webview_text = visible_text_len(&webview);
+    let http_text = visible_text_len(&http);
+    if webview_text >= http_text {
+        tracing::info!(
+            "[web_fetch] Using WebView HTML (visible_chars={webview_text}, http_visible_chars={http_text})"
+        );
+        webview
+    } else {
+        tracing::info!(
+            "[web_fetch] WebView HTML is thinner than the HTTP body (visible_chars={webview_text} < {http_text}); using HTTP"
+        );
+        http
     }
 }
 
@@ -704,6 +803,32 @@ mod tests {
         assert_eq!(full, body);
         let display = sandbox.display(&entry.path());
         assert!(preview.contains(&display), "{preview}");
+    }
+
+    #[test]
+    fn thinner_webview_shell_loses_to_http_body() {
+        let shell = "<html><body><div id=\"root\"></div></body></html>";
+        let http = "<html><body><p>256 GB storage and 5000 mAh battery</p></body></html>";
+        let chosen = choose_richer_html(shell.to_string(), http.to_string());
+        assert!(chosen.contains("256 GB"));
+        assert!(chosen.contains("5000 mAh"));
+    }
+
+    #[test]
+    fn hydrated_webview_wins_when_it_has_more_text() {
+        let webview = "<html><body><p>256 GB</p><p>Buy now $399</p></body></html>";
+        let http = "<html><body><p>256 GB</p></body></html>";
+        let chosen = choose_richer_html(webview.to_string(), http.to_string());
+        assert!(chosen.contains("$399"));
+    }
+
+    #[test]
+    fn interstitial_webview_does_not_hide_http_body() {
+        let webview = "<html><head><title>Just a moment...</title></head><body>cf-browser-verification</body></html>";
+        let http = "<html><body><p>5000 mAh</p></body></html>";
+        let chosen = choose_richer_html(webview.to_string(), http.to_string());
+        assert!(chosen.contains("5000 mAh"));
+        assert!(!webview_html_is_rich(webview));
     }
 
     #[test]

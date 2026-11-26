@@ -3,7 +3,9 @@ package org.phonebuddy
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.view.View
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import org.json.JSONArray
@@ -435,13 +437,50 @@ class NativeRuntime(routingJson: String, rootDir: String) : AutoCloseable {
 
 private object SystemWebViewHost {
     private const val TAG = "PhoneBuddy-WebView"
+    private const val SETTLE_QUIET_TICKS = 2
+    private const val SETTLE_POLL_MS = 250L
+    private const val SETTLE_CAP_MS = 2_500L
+    /** Quiet-period probe. Returns how many consecutive polls saw no DOM mutations after load. */
+    private const val SETTLE_JS = """
+        (function(){
+          var root = document.documentElement;
+          if (!root) return 0;
+          if (!window.__pbObs) {
+            window.__pbChanges = 0;
+            window.__pbStable = 0;
+            window.__pbLast = 0;
+            window.__pbObs = new MutationObserver(function(){ window.__pbChanges++; });
+            window.__pbObs.observe(root, {subtree:true, childList:true, attributes:true, characterData:true});
+          }
+          if (document.readyState !== 'complete' || window.__pbChanges !== window.__pbLast) {
+            window.__pbStable = 0;
+            window.__pbLast = window.__pbChanges;
+            return 0;
+          }
+          window.__pbStable++;
+          return window.__pbStable;
+        })()
+    """
     private val main = Handler(Looper.getMainLooper())
     private val contexts = java.util.concurrent.ConcurrentHashMap<NativeAgent, Context>()
+    private val queue = ArrayDeque<QueuedFetch>()
+    private var active = false
     private var webView: WebView? = null
     private var webViewOwner: NativeAgent? = null
     private var pendingCallId: String? = null
     private var pendingOwner: NativeAgent? = null
     private var timeoutRunnable: Runnable? = null
+    private var settleRunnable: Runnable? = null
+    private var settleStartedAt = 0L
+    private var settleGeneration = 0
+    private var pageFinished = false
+    private var capturing = false
+
+    private data class QueuedFetch(
+        val owner: NativeAgent,
+        val callId: String,
+        val requestJson: String,
+    )
 
     @JvmStatic
     fun install(owner: NativeAgent, context: Context) {
@@ -453,13 +492,16 @@ private object SystemWebViewHost {
     fun detach(owner: NativeAgent) {
         val wasInstalledOwner = contexts.remove(owner) != null
         main.post {
-            if (pendingOwner === owner) {
-                timeoutRunnable?.let { main.removeCallbacks(it) }
-                timeoutRunnable = null
-                pendingCallId = null
-                pendingOwner = null
+            val dropped = queue.filter { it.owner === owner }
+            queue.removeAll { it.owner === owner }
+            for (job in dropped) {
+                job.owner.completeWebView(job.callId, false, "SystemWebViewHost detached")
             }
-            releaseWebView(owner)
+            if (pendingOwner === owner) {
+                finish(false, "SystemWebViewHost detached")
+            } else {
+                releaseWebView(owner)
+            }
         }
         if (wasInstalledOwner) {
             Log.i(TAG, "Detached SystemWebViewHost for agent")
@@ -469,15 +511,32 @@ private object SystemWebViewHost {
     @JvmStatic
     fun onFetch(owner: NativeAgent, callId: String, requestJson: String) {
         Log.d(TAG, "onFetch callback received from native engine: callId=$callId")
-        main.post { start(owner, callId, requestJson) }
+        main.post {
+            queue.addLast(QueuedFetch(owner, callId, requestJson))
+            drain()
+        }
+    }
+
+    /** One WebView is shared. Later fetches wait instead of cancelling the one in flight. */
+    private fun drain() {
+        if (active) return
+        val next = queue.removeFirstOrNull() ?: return
+        active = true
+        start(next.owner, next.callId, next.requestJson)
+    }
+
+    private fun reject(owner: NativeAgent, callId: String, message: String) {
+        Log.w(TAG, "Reject WebView request: callId=$callId, reason=$message")
+        owner.completeWebView(callId, false, message)
+        active = false
+        drain()
     }
 
     private fun start(owner: NativeAgent, callId: String, requestJson: String) {
-        failPending("superseded by a newer WebView fetch")
         val context = contexts[owner]
         if (context == null) {
             Log.w(TAG, "Cannot start WebView fetch (owner=$owner, context=null)")
-            owner.completeWebView(callId, false, "SystemWebViewHost is not installed for engine")
+            reject(owner, callId, "SystemWebViewHost is not installed for engine")
             return
         }
 
@@ -485,14 +544,14 @@ private object SystemWebViewHost {
             JSONObject(requestJson)
         } catch (e: Exception) {
             Log.e(TAG, "Invalid WebView request JSON: ${e.message}")
-            owner.completeWebView(callId, false, "invalid WebView request JSON: ${e.message}")
+            reject(owner, callId, "invalid WebView request JSON: ${e.message}")
             return
         }
 
         val url = obj.optString("url")
         if (url.isNullOrBlank()) {
             Log.e(TAG, "WebView request missing URL for callId=$callId")
-            owner.completeWebView(callId, false, "WebView request missing url")
+            reject(owner, callId, "WebView request missing url")
             return
         }
         val method = obj.optString("method", "GET").uppercase()
@@ -503,6 +562,9 @@ private object SystemWebViewHost {
         val view = ensureWebView(context, owner)
         pendingCallId = callId
         pendingOwner = owner
+        pageFinished = false
+        capturing = false
+        settleStartedAt = 0L
 
         // Custom headers
         val headerMap = HashMap<String, String>()
@@ -525,8 +587,13 @@ private object SystemWebViewHost {
         )
 
         val timeout = Runnable {
-            Log.w(TAG, "✖ [HeadlessWebView] Navigation timed out after ${timeoutMs}ms: url=$url, callId=$callId")
-            finish(false, "Android WebView navigation timed out")
+            if (pageFinished && !capturing && webView != null && pendingCallId == callId) {
+                Log.w(TAG, "✖ [HeadlessWebView] Timed out during settle; capturing current DOM: url=$url, callId=$callId")
+                captureHtml(webView!!, callId, url, settleGeneration)
+            } else if (!capturing) {
+                Log.w(TAG, "✖ [HeadlessWebView] Navigation timed out after ${timeoutMs}ms: url=$url, callId=$callId")
+                finish(false, "Android WebView navigation timed out")
+            }
         }
         timeoutRunnable = timeout
         main.postDelayed(timeout, timeoutMs)
@@ -552,22 +619,27 @@ private object SystemWebViewHost {
         val view = WebView(context)
         view.settings.javaScriptEnabled = true
         view.settings.domStorageEnabled = true
+        view.settings.useWideViewPort = true
+        view.settings.loadWithOverviewMode = true
+        // A zero-size WebView skips layout-dependent sections. Give it a phone
+        // viewport even though it is not attached to a window.
+        val width = 1080
+        val height = 2400
+        view.measure(
+            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY)
+        )
+        view.layout(0, 0, width, height)
         view.webViewClient = object : WebViewClient() {
             override fun onPageFinished(view: WebView, url: String) {
                 if (view !== webView) return
                 val callId = pendingCallId ?: return
-                view.evaluateJavascript(
-                    "(function(){return document.documentElement.outerHTML;})()"
-                ) { value ->
-                    if (view === webView && pendingCallId == callId) {
-                        val html = decodeJsString(value)
-                        Log.i(
-                            TAG,
-                            "✔ [HeadlessWebView] Succeeded loading HTML: callId=$callId, url=$url, html_bytes=${html.length}"
-                        )
-                        finish(true, html)
-                    }
-                }
+                pageFinished = true
+                settleStartedAt = SystemClock.uptimeMillis()
+                settleGeneration += 1
+                val generation = settleGeneration
+                Log.i(TAG, "Page finished; waiting for DOM to settle: callId=$callId, url=$url")
+                scheduleSettle(view, callId, url, generation, 0L)
             }
 
             @Deprecated("Deprecated in Java")
@@ -590,28 +662,64 @@ private object SystemWebViewHost {
         return view
     }
 
+    private fun scheduleSettle(view: WebView, callId: String, url: String, generation: Int, delayMs: Long) {
+        settleRunnable?.let { main.removeCallbacks(it) }
+        val runnable = Runnable {
+            if (view !== webView || pendingCallId != callId || capturing || generation != settleGeneration) return@Runnable
+            val elapsed = SystemClock.uptimeMillis() - settleStartedAt
+            if (elapsed >= SETTLE_CAP_MS) {
+                captureHtml(view, callId, url, generation)
+                return@Runnable
+            }
+            view.evaluateJavascript(SETTLE_JS) { value ->
+                if (view !== webView || pendingCallId != callId || capturing || generation != settleGeneration) return@evaluateJavascript
+                val stable = value?.trim()?.trim('"')?.toIntOrNull() ?: 0
+                if (stable >= SETTLE_QUIET_TICKS) {
+                    captureHtml(view, callId, url, generation)
+                } else {
+                    scheduleSettle(view, callId, url, generation, SETTLE_POLL_MS)
+                }
+            }
+        }
+        settleRunnable = runnable
+        main.postDelayed(runnable, delayMs)
+    }
+
+    private fun captureHtml(view: WebView, callId: String, url: String, generation: Int) {
+        if (capturing || pendingCallId != callId || view !== webView || generation != settleGeneration) return
+        capturing = true
+        settleRunnable?.let { main.removeCallbacks(it) }
+        settleRunnable = null
+        view.evaluateJavascript(
+            "(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()"
+        ) { value ->
+            if (view === webView && pendingCallId == callId) {
+                val html = decodeJsString(value)
+                Log.i(
+                    TAG,
+                    "✔ [HeadlessWebView] Succeeded loading HTML: callId=$callId, url=$url, html_bytes=${html.length}"
+                )
+                finish(true, html)
+            }
+        }
+    }
+
     private fun finish(ok: Boolean, output: String) {
         val callId = pendingCallId ?: return
         val owner = pendingOwner
         pendingCallId = null
         pendingOwner = null
+        pageFinished = false
+        capturing = false
         timeoutRunnable?.let { main.removeCallbacks(it) }
         timeoutRunnable = null
+        settleRunnable?.let { main.removeCallbacks(it) }
+        settleRunnable = null
         owner?.let { releaseWebView(it) }
         Log.d(TAG, "Completed WebView request: callId=$callId, ok=$ok, output_len=${output.length}")
         owner?.completeWebView(callId, ok, output)
-    }
-
-    private fun failPending(message: String) {
-        val callId = pendingCallId ?: return
-        val owner = pendingOwner
-        pendingCallId = null
-        pendingOwner = null
-        timeoutRunnable?.let { main.removeCallbacks(it) }
-        timeoutRunnable = null
-        owner?.let { releaseWebView(it) }
-        Log.w(TAG, "Fail pending WebView request: callId=$callId, reason=$message")
-        owner?.completeWebView(callId, false, message)
+        active = false
+        drain()
     }
 
     /** Release the current page so its DOM, JavaScript, and renderer resources cannot
