@@ -6,6 +6,8 @@
 //! Ported safety path from grok-build: URL validation, HTTPS upgrade, SSRF
 //! checks (`tools/ssrf.rs`), body size limits. Markdown conversion uses the
 //! same `htmd` crate as desktop (skip script/style/noscript/svg/iframe/…).
+//! Long pages follow grok-build `web_fetch`: strip nav/header/footer, return an
+//! inline preview, and save the full markdown so `read_file` can page through it.
 
 use std::sync::Arc;
 
@@ -25,8 +27,13 @@ use crate::tools::{
     Tool, ToolCtx, ToolOutput, ToolSpec,
 };
 
-/// Default maximum returned characters for web_fetch output.
-pub const DEFAULT_MAX_CHARS: usize = 8000;
+/// Inline preview size when `max_chars` is omitted.
+/// grok-build uses 3% of a 128k-token window (4 bytes/token) = 15_360.
+/// Characters past this preview are written under `.phonebuddy/web_fetch/`
+/// and the preview tells the model to continue with `read_file`.
+pub const DEFAULT_MAX_CHARS: usize = 15_360;
+/// Directory, relative to the workspace root, that holds full page markdown.
+const WEB_FETCH_DIR: &str = ".phonebuddy/web_fetch";
 /// Max response body (10 MB).
 pub const MAX_CONTENT_LENGTH: usize = MAX_WEB_BODY_LENGTH;
 /// Max redirects (10).
@@ -89,7 +96,9 @@ impl Tool for WebFetchTool {
             description: concat!(
                 "Fetch a web page and convert its content into a token-efficient representation ",
                 "(Markdown, Interactive Element Tree with refs, or Compact Text). ",
-                "Uses native browser User-Agent headers to avoid anti-bot blocks."
+                "Uses native browser User-Agent headers to avoid anti-bot blocks. ",
+                "Long pages return an inline preview; the full text is saved in the workspace. ",
+                "Continue with `read_file` using `offset` and `limit` on the path in the preview."
             )
             .into(),
             parameters: schema_object(
@@ -108,7 +117,7 @@ impl Tool for WebFetchTool {
                     (
                         "max_chars",
                         s_integer(),
-                        "Maximum character limit of output (default: 8000).",
+                        "Inline preview size in characters (default: 15360). The full page is saved when it is longer than this.",
                     ),
                 ],
                 &["url"],
@@ -288,6 +297,10 @@ impl Tool for WebFetchTool {
             }
         };
 
+        // Drop site chrome before conversion so the preview starts at the article.
+        // grok-build `clean_html` does this; a hard cut of the raw page kept only
+        // the global nav on long marketing sites.
+        let html_content = clean_html(&html_content);
         let result_text = match mode.to_lowercase().as_str() {
             "interactive" => convert_html_to_interactive_tree(&html_content),
             "compact" => convert_html_to_compact_tree(&html_content),
@@ -296,21 +309,114 @@ impl Tool for WebFetchTool {
         };
 
         let formatted = format!("URL: {}\n\n{}", url_str, result_text);
-
-        let output = truncate_chars(&formatted, max_chars);
+        let output = present_fetched_content(&formatted, max_chars, &ctx.sandbox);
         Ok(ToolOutput::new(output))
     }
 }
 
+/// Inline preview plus, when the page is longer, a workspace file the model
+/// can page with `read_file`. A failed save still marks the preview as truncated.
+fn present_fetched_content(content: &str, budget_chars: usize, sandbox: &crate::tools::fs::Sandbox) -> String {
+    let total = content.chars().count();
+    let budget = budget_chars.max(1);
+    if total <= budget {
+        return content.to_string();
+    }
+    let saved = save_full_page(content, sandbox);
+    inline_preview(content, budget, total, saved.as_deref())
+}
+
+fn save_full_page(content: &str, sandbox: &crate::tools::fs::Sandbox) -> Option<String> {
+    let dir = sandbox.root().join(WEB_FETCH_DIR);
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        tracing::warn!("[web_fetch] failed to create {WEB_FETCH_DIR}: {err}");
+        return None;
+    }
+    let name = format!("{}.md", uuid::Uuid::new_v4());
+    let path = dir.join(&name);
+    if let Err(err) = std::fs::write(&path, content) {
+        tracing::warn!("[web_fetch] failed to save full page: {err}");
+        return None;
+    }
+    Some(sandbox.display(&path))
+}
+
+fn inline_preview(content: &str, budget_chars: usize, total_chars: usize, saved_path: Option<&str>) -> String {
+    let hint = match saved_path {
+        Some(path) => format!(
+            " Full content saved to: {path}. Use `read_file` with `offset` and `limit` to read it in chunks."
+        ),
+        None => " The full page could not be saved; raise `max_chars` or fetch again.".to_string(),
+    };
+    // Footer length barely depends on the shown count (digit width). Size it
+    // with the budget, then take a preview that leaves room for the real footer.
+    let provisional = recovery_footer(budget_chars, total_chars, &hint);
+    let footer_chars = provisional.chars().count();
+    let preview_chars = budget_chars.saturating_sub(footer_chars).max(1);
+    let preview: String = content.chars().take(preview_chars).collect();
+    let footer = recovery_footer(preview.chars().count(), total_chars, &hint);
+    format!("{preview}{footer}")
+}
+
+fn recovery_footer(shown_chars: usize, total_chars: usize, hint: &str) -> String {
+    format!(
+        "\n\n[web_fetch content truncated: showing first {shown_chars} of {total_chars} characters.{hint}]"
+    )
+}
+
 /// Port of grok `html_to_markdown` via htmd.
 fn html_to_markdown_htmd(converter: &htmd::HtmlToMarkdown, html: &str) -> String {
-    match converter.convert(html) {
+    let cleaned = clean_html(html);
+    match converter.convert(&cleaned) {
         Ok(md) => normalize_whitespace(&md),
         Err(_) => {
             // Fallback to regex path if htmd fails on pathological HTML.
-            convert_html_to_markdown(html, "")
+            convert_html_to_markdown(&cleaned, "")
         }
     }
+}
+
+/// Remove site chrome before markdown conversion.
+///
+/// Port of grok-build `clean_html`. The upstream `[class*='ad-']` / `[id*='ad-']`
+/// selectors are omitted: they match unrelated fragments such as `load-` and
+/// `head-` and would delete product content on pages like samsung.com.
+fn clean_html(html: &str) -> String {
+    let mut document = scraper::Html::parse_document(html);
+    let root_id = document
+        .tree
+        .root()
+        .children()
+        .find(|child| child.value().is_element())
+        .map(|node| node.id());
+
+    let selectors: Vec<scraper::Selector> = [
+        "nav",
+        "header",
+        "footer",
+        "[class*='cookie']",
+        "[class*='sidebar']",
+        "[class*='advert']",
+        "[id*='cookie']",
+        "[id*='sidebar']",
+        "[id*='advert']",
+    ]
+    .iter()
+    .filter_map(|s| scraper::Selector::parse(s).ok())
+    .collect();
+
+    for selector in &selectors {
+        let ids: Vec<_> = document.select(selector).map(|el| el.id()).collect();
+        for id in ids {
+            if Some(id) == root_id {
+                continue;
+            }
+            if let Some(mut node) = document.tree.get_mut(id) {
+                node.detach();
+            }
+        }
+    }
+    document.html()
 }
 
 /// Strips noise tags (<script>, <style>, <noscript>, <svg>, comments) from HTML.
@@ -558,6 +664,56 @@ mod tests {
         assert!(md.contains("Title Heading"), "md={md}");
         assert!(md.contains("Hello") || md.contains("world"), "md={md}");
         assert!(!md.contains("console.log"), "md={md}");
+    }
+
+    #[test]
+    fn clean_html_strips_site_chrome_and_keeps_specs() {
+        let nav = "<a>Menu item</a>".repeat(400);
+        let html = format!(
+            "<html><body><nav>{nav}</nav><header id=\"header\">Banner</header>\
+             <main><h1>Galaxy</h1><p>256 GB storage and 5000 mAh battery</p></main>\
+             <footer>Copyright</footer><div class=\"cookie-bar\">Accept cookies</div></body></html>"
+        );
+        let conv = htmd::HtmlToMarkdown::builder()
+            .skip_tags(vec!["script", "style", "noscript", "svg", "iframe"])
+            .build();
+        let md = html_to_markdown_htmd(&conv, &html);
+        assert!(md.contains("256 GB"), "md={md}");
+        assert!(md.contains("5000 mAh"), "md={md}");
+        assert!(!md.contains("Menu item"), "md={md}");
+        assert!(!md.contains("Accept cookies"), "md={md}");
+        assert!(!md.contains("Copyright"), "md={md}");
+    }
+
+    #[test]
+    fn long_page_saves_full_text_and_points_at_read_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = crate::tools::fs::Sandbox::new(dir.path()).unwrap();
+        let body = "SPEC line.\n".repeat(4_000);
+        let preview = present_fetched_content(&body, 1_000, &sandbox);
+        assert!(preview.contains("web_fetch content truncated"), "{preview}");
+        assert!(preview.contains("read_file"), "{preview}");
+        assert!(preview.chars().count() < body.chars().count());
+        let saved_dir = sandbox.root().join(WEB_FETCH_DIR);
+        let entry = std::fs::read_dir(&saved_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let full = std::fs::read_to_string(entry.path()).unwrap();
+        assert_eq!(full, body);
+        let display = sandbox.display(&entry.path());
+        assert!(preview.contains(&display), "{preview}");
+    }
+
+    #[test]
+    fn short_page_is_returned_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = crate::tools::fs::Sandbox::new(dir.path()).unwrap();
+        let body = "Price $10 and 256 GB";
+        let preview = present_fetched_content(body, DEFAULT_MAX_CHARS, &sandbox);
+        assert_eq!(preview, body);
+        assert!(!sandbox.root().join(WEB_FETCH_DIR).exists());
     }
 
     #[test]

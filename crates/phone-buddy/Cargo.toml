@@ -41,6 +41,7 @@ walkdir = { workspace = true }
 encoding_rs = { workspace = true }
 infer = { workspace = true }
 htmd = { workspace = true }
+scraper = { workspace = true }
 
 csv = { workspace = true }
 quick-xml = { workspace = true }

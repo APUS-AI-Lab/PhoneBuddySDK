@@ -81,6 +81,8 @@ encoding_rs = "0.8"
 infer = "0.19"
 # HTML → Markdown (web_fetch; pure Rust, same as grok-build)
 htmd = "0.5"
+# Boilerplate stripping before markdown conversion (same crate as grok-build web_fetch)
+scraper = "0.23"
 
 # ---- Office documents (pure Rust) ----
 calamine = { version = "0.26", default-features = false }
