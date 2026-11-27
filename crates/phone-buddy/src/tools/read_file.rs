@@ -16,7 +16,7 @@ use serde_json::Value;
 use crate::error::{EngineError, EngineResult};
 use crate::tools::binary;
 use crate::tools::{
-    arg_opt_usize, arg_str, schema_object, s_integer, s_string, Tool, ToolCtx, ToolOutput, ToolSpec,
+    arg_opt_usize, arg_str, s_integer, s_string, schema_object, Tool, ToolCtx, ToolOutput, ToolSpec,
 };
 
 /// Max lines returned by default (grok: `MAX_LINES_READ = 1000`).
@@ -131,30 +131,118 @@ impl Tool for ReadFileTool {
         };
 
         let total_lines = count_lines(&text);
-        let extracted = extract_file_content_lines(&text, offset_raw, Some(limit), total_lines);
-
-        let mut result = format!(
-            "File: {} ({} lines, {} bytes)\n{}",
+        let header = format!(
+            "File: {} ({} lines, {} bytes)\n",
             ctx.sandbox.display(&abs),
             total_lines,
-            meta.len(),
-            extracted
+            meta.len()
         );
-        let start_line = resolve_read_start_line(&text, offset_raw);
-        let end_shown = (start_line + limit - 1).min(total_lines.max(1));
-        if start_line > 1 || end_shown < total_lines {
-            use std::fmt::Write as _;
-            let _ = writeln!(
-                result,
-                "…[showing lines {start_line}..{end_shown} of {total_lines}; re-read with an offset to continue]"
-            );
-        }
-        Ok(ToolOutput::new(truncate_output(result)))
+        // grok-build `apply_byte_budget` keeps whole lines that fit and names
+        // the next offset. A later char-cut would delete that marker, so the
+        // model stops inside a long page and reports the rest as missing.
+        let result = fit_read_window(&text, &header, offset_raw, limit, total_lines);
+        Ok(ToolOutput::new(result))
     }
 }
 
-fn truncate_output(s: String) -> String {
-    crate::tools::truncate_chars(&s, MAX_OUTPUT_CHARS + 2_000)
+/// Window of `text` that fits in [`MAX_OUTPUT_CHARS`], including a continuation
+/// marker. When the file continues, the marker names the next `offset`.
+fn fit_read_window(
+    text: &str,
+    header: &str,
+    offset_raw: Option<i64>,
+    limit: usize,
+    total_lines: usize,
+) -> String {
+    if text.is_empty() {
+        let body = extract_file_content_lines(text, offset_raw, Some(limit), total_lines);
+        return format!("{header}{body}");
+    }
+    let start_line = resolve_read_start_line(text, offset_raw);
+    if start_line > total_lines {
+        return header.to_string();
+    }
+    let available = total_lines - start_line + 1;
+    let requested = limit.min(available).max(1);
+    let take = lines_that_fit(text, header, offset_raw, requested, total_lines, start_line);
+    let body = extract_file_content_lines(text, offset_raw, Some(take), total_lines);
+    let end_line = start_line + take - 1;
+    let marker = continuation_marker(start_line, end_line, total_lines);
+    let combined = format!("{header}{body}{marker}");
+    if combined.chars().count() <= MAX_OUTPUT_CHARS {
+        return combined;
+    }
+    // One line is wider than the window. Keep a marker so the model can move
+    // to the next line; the rest of this line is not addressable by offset.
+    let note = if start_line < total_lines {
+        format!(
+            "\n... [line {start_line} exceeds the read window; rerun with offset={} for the next line] ...",
+            start_line + 1
+        )
+    } else {
+        format!("\n... [line {start_line} exceeds the read window; the rest of this line is omitted] ...")
+    };
+    let room = MAX_OUTPUT_CHARS.saturating_sub(header.chars().count() + note.chars().count());
+    let cut: String = body.chars().take(room).collect();
+    format!("{header}{cut}{note}")
+}
+
+fn lines_that_fit(
+    text: &str,
+    header: &str,
+    offset_raw: Option<i64>,
+    requested: usize,
+    total_lines: usize,
+    start_line: usize,
+) -> usize {
+    let mut lo = 1usize;
+    let mut hi = requested;
+    let mut best = 1usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if window_char_len(text, header, offset_raw, mid, total_lines, start_line)
+            <= MAX_OUTPUT_CHARS
+        {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 1 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+/// Size of the uncut window. Callers use this to choose a line count; cutting
+/// the text first would make every window look like it fits.
+fn window_char_len(
+    text: &str,
+    header: &str,
+    offset_raw: Option<i64>,
+    take: usize,
+    total_lines: usize,
+    start_line: usize,
+) -> usize {
+    let body = extract_file_content_lines(text, offset_raw, Some(take), total_lines);
+    let end_line = start_line + take - 1;
+    let marker = continuation_marker(start_line, end_line, total_lines);
+    header.chars().count() + body.chars().count() + marker.chars().count()
+}
+
+fn continuation_marker(start_line: usize, end_line: usize, total_lines: usize) -> String {
+    if end_line < total_lines {
+        let next_offset = end_line + 1;
+        format!(
+            "\n... [file has {total_lines} total lines; showing lines {start_line}-{end_line}; rerun with offset={next_offset}] ..."
+        )
+    } else if start_line > 1 {
+        format!(
+            "\n... [file has {total_lines} total lines; showing lines {start_line}-{end_line}] ..."
+        )
+    } else {
+        String::new()
+    }
 }
 
 /// Count logical lines via `split_inclusive` (matches upstream line indexing).
@@ -300,5 +388,69 @@ mod tests {
         // For practical -1 meaning "last content line", models use limit too.
         let start = resolve_read_start_line(content, Some(-1));
         assert!(start >= 1);
+    }
+
+    #[tokio::test]
+    async fn long_file_names_the_next_offset_inside_the_char_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = Arc::new(crate::tools::fs::Sandbox::new(dir.path()).unwrap());
+        let mut body = String::new();
+        for i in 1..=200 {
+            body.push_str(&format!("{:04} {}\n", i, "w".repeat(1_000)));
+        }
+        std::fs::write(dir.path().join("page.md"), &body).unwrap();
+        let ctx = ToolCtx {
+            sandbox,
+            cancel: tokio_util::sync::CancellationToken::new(),
+        };
+        let tool = ReadFileTool;
+        let first = tool
+            .execute(serde_json::json!({"path": "page.md"}), &ctx)
+            .await
+            .unwrap();
+        assert!(
+            first.text.chars().count() <= MAX_OUTPUT_CHARS,
+            "{}",
+            first.text.chars().count()
+        );
+        assert!(first.text.contains("rerun with offset="), "{}", first.text);
+        let offset: i64 = first
+            .text
+            .split("offset=")
+            .nth(1)
+            .and_then(|rest| rest.split([']', ' ']).next())
+            .and_then(|n| n.parse().ok())
+            .expect("next offset");
+        assert!(offset > 1, "{offset}");
+        let second = tool
+            .execute(
+                serde_json::json!({"path": "page.md", "offset": offset, "limit": 5}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let marker = format!("{:04}", offset);
+        assert!(
+            second.text.contains(&marker),
+            "offset {offset}:\n{}",
+            second.text
+        );
+    }
+
+    #[test]
+    fn one_overlong_line_keeps_a_next_offset_marker() {
+        let text = format!("{}END\nnext line\n", "a".repeat(MAX_OUTPUT_CHARS + 5_000));
+        let header = "File: page.md (2 lines, 0 bytes)\n";
+        let rendered = fit_read_window(&text, header, None, 10, 2);
+        assert!(
+            rendered.chars().count() <= MAX_OUTPUT_CHARS,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.contains("rerun with offset=2"), "{rendered}");
+        assert!(
+            !rendered.contains("END"),
+            "the tail of the long line is past the window"
+        );
     }
 }

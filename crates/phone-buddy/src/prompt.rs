@@ -112,6 +112,7 @@ Keep going until the request is done. Do not end a turn on a promise.
 If a tool fails, report the failure with its output; do not claim success.
 Do exactly what was asked — do not quietly narrow or widen the scope.
 When calling tools, execute them directly. Do not generate or speculate on the final answer before receiving tool results.
+When `web_fetch` says a page was truncated, the preview is not the whole page. Read the saved file with `read_file` (`offset` and `limit`), using the next offset and heading lines in the preview, or search it with `grep`, before answering from that page.
 Skip the plan tool for simple single-step requests.
 Keep replies proportional to the task; do not default to a formal report.
 </working>
@@ -176,6 +177,17 @@ mod tests {
     }
 
     #[test]
+    fn truncated_web_fetch_tells_the_model_to_keep_reading() {
+        let prompt = build_system_prompt(&cfg());
+        assert!(prompt.contains("web_fetch"));
+        assert!(prompt.contains("not the whole page"));
+        assert!(prompt.contains("read_file"));
+        assert!(prompt.contains("grep"));
+        let sub = build_subagent_prompt(&cfg());
+        assert!(sub.contains("not the whole page"));
+    }
+
+    #[test]
     fn web_search_line_is_on_primary_prompt() {
         let mut c = cfg();
         c.enable_web_search = false;
@@ -231,9 +243,8 @@ mod tests {
     fn system_prompt_override_replaces_builtin_sandbox_sections() {
         let mut c = cfg();
         c.enable_web_search = true;
-        c.system_prompt_override = Some(
-            "  You are APUS Browser AI, an on-device reading assistant.  ".into(),
-        );
+        c.system_prompt_override =
+            Some("  You are APUS Browser AI, an on-device reading assistant.  ".into());
 
         let primary = build_system_prompt(&c);
         assert_eq!(
@@ -263,7 +274,9 @@ mod tests {
         c.system_prompt_extra = Some("  Quote sentence indices as [n].  ".into());
         let with_extra = build_system_prompt(&c);
         assert!(with_extra.starts_with("You are APUS Browser AI"));
-        assert!(with_extra.contains("<product_instructions>\nQuote sentence indices as [n].\n</product_instructions>"));
+        assert!(with_extra.contains(
+            "<product_instructions>\nQuote sentence indices as [n].\n</product_instructions>"
+        ));
     }
 
     #[test]
